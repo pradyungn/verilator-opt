@@ -56,6 +56,9 @@ class V3OrderCFuncEmitter final {
     AstCFunc* m_funcp = nullptr;
     // The AstIf gating the current supernode, which its statements go under, if gated
     AstIf* m_gatep = nullptr;
+    // Function holding the logic of the current gated supernode, called under m_gatep. The gate
+    // and notification stay outside, so identical bodies of different instances can combine.
+    AstCFunc* m_bodyp = nullptr;
     // Whether emitting a supernode, which must stay in one function
     bool m_inSupernode = false;
     // Function ordinals to ensure unique names
@@ -124,7 +127,8 @@ public:
     }
 
     // Start emitting a supernode starting with 'lVtxp': all logic up to endSupernode goes into
-    // one function, under 'condp' if not nullptr. Returns that function.
+    // one function. With 'condp', the logic goes into a function of its own, called under
+    // 'if (condp)' in that function, and addStmts adds under the 'if'. Returns the outer function.
     AstCFunc* beginSupernode(const OrderLogicVertex* lVtxp, AstNodeExpr* condp) {
         UASSERT_OBJ(!m_inSupernode, lVtxp->nodep(), "Supernodes cannot nest");
         UASSERT_OBJ(!lVtxp->nodep()->isSuspendable(), lVtxp->nodep(),
@@ -136,6 +140,14 @@ public:
         if (condp) {
             m_gatep = new AstIf{condp->fileline(), condp};
             m_funcp->addStmtsp(m_gatep);
+            FileLine* const flp = lVtxp->nodep()->fileline();
+            AstScope* const scopep = lVtxp->scopep();
+            const std::string name = cfuncName(flp, scopep, scopep->modp(), lVtxp) + "__pheasant";
+            m_bodyp = new AstCFunc{flp, name, scopep, ""};
+            m_bodyp->isStatic(false);
+            m_bodyp->isLoose(true);
+            m_bodyp->slow(m_slow);
+            scopep->addBlocksp(m_bodyp);
         }
         return m_funcp;
     }
@@ -143,6 +155,12 @@ public:
     // Finish the current supernode, ending it with the given statements (may be nullptr)
     void endSupernode(AstNodeStmt* stmtsp) {
         UASSERT(m_inSupernode, "Not in a supernode");
+        if (m_bodyp) {
+            AstCCall* const callp = new AstCCall{m_bodyp->fileline(), m_bodyp};
+            callp->dtypeSetVoid();
+            m_gatep->addThensp(callp->makeStmt());
+            m_bodyp = nullptr;
+        }
         if (stmtsp) addStmts(stmtsp);
         m_gatep = nullptr;
         m_inSupernode = false;
@@ -222,7 +240,11 @@ public:
             // Create a new function if we don't have a current one
             ensureFunction(currp->fileline(), lVtxp);
             // Add the code to the current function
-            addStmts(currp);
+            if (m_bodyp) {
+                m_bodyp->addStmtsp(currp);
+            } else {
+                addStmts(currp);
+            }
         }
         // Put suspendable processes into individual functions on their own
         if (suspendable) forceNewFunction();

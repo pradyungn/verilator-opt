@@ -292,16 +292,11 @@ void checkSoleWriters(const std::vector<PheasantVertex>& vertices,
 class PheasantGrouper final {
     OrderMTaskGraph& m_graph;  // The graph being grouped
     std::unordered_map<const LogicMTask*, PheasantGroup>& m_groups;  // Group of each MTask
-    const size_t m_maxNodes = v3Global.opt.pheasantPartitionSize();  // Most logic per supernode
+    const uint64_t m_maxCost = v3Global.opt.pheasantPartitionSize();  // Most cost per supernode
     std::array<size_t, 4> m_merges{};  // Number of merges by each rule, and sequential
     size_t m_cut = 0;  // Dependencies between segments of the sequential partitioning
     std::vector<LogicMTask*> m_order;  // The topological order partitioned
 
-    static size_t nodes(LogicMTask* mtaskp) {
-        size_t n = 0;
-        for (const OrderMoveVertex& mVtx : mtaskp->vertexList()) n += mVtx.logicp() ? 1 : 0;
-        return n;
-    }
     bool isLogic(const LogicMTask* mtaskp) const {
         return mtaskp != m_graph.entryp() && mtaskp != m_graph.exitp();
     }
@@ -311,7 +306,7 @@ class PheasantGrouper final {
         const PheasantGroup& a = m_groups.at(ap);
         const PheasantGroup& b = m_groups.at(bp);
         return a.m_gated && b.m_gated && a.m_domainp == b.m_domainp
-               && (ap == bp || nodes(ap) + nodes(bp) <= m_maxNodes);
+               && (ap == bp || ap->cost() + bp->cost() <= m_maxCost);
     }
     void merge(LogicMTask* recipientp, LogicMTask* donorp, size_t rule) {
         m_groups.erase(donorp);
@@ -394,15 +389,13 @@ class PheasantGrouper final {
     }
 
     // Kernighan's optimal sequential partitioning of 'run' into contiguous segments of at most
-    // m_maxNodes logic vertices, with the fewest dependencies between segments. Merges each.
+    // m_maxCost static cost, with the fewest dependencies between segments. Merges each.
     // 'run' is m_order[runEnd - run.size(), runEnd); the MTasks merged away are cleared there.
     void partitionRun(const std::vector<LogicMTask*>& run, size_t runEnd) {
         const size_t n = run.size();
         if (n < 2) return;
         std::unordered_map<const LogicMTask*, size_t> index;
         for (size_t i = 0; i < n; ++i) index.emplace(run[i], i);
-        std::vector<size_t> sizes(n);  // Logic vertices in each MTask
-        for (size_t i = 0; i < n; ++i) sizes[i] = nodes(run[i]);
         std::vector<std::vector<size_t>> nbrs(n);  // Dependencies within the run, by index
         for (size_t i = 0; i < n; ++i) {
             for (V3GraphEdge& edge : run[i]->outEdges()) {
@@ -417,14 +410,14 @@ class PheasantGrouper final {
         std::vector<size_t> start(n + 1, 0);
         best[0] = 0;
         for (size_t j = 1; j <= n; ++j) {
-            size_t size = 0;
+            uint64_t cost = 0;
             size_t cut = 0;  // Dependencies between run[0, i) and the segment run[i, j)
             for (size_t i = j; i-- > 0;) {
-                size += sizes[i];
-                if (size > m_maxNodes && i + 1 < j) break;  // Over-size MTask is a segment alone
-                // shortcut: bounds the MTasks without logic per segment, so the window stays
+                cost += run[i]->cost();
+                if (cost > m_maxCost && i + 1 < j) break;  // Over-size MTask is a segment alone
+                // shortcut: bounds the MTasks without cost per segment, so the window stays
                 // linear; raise if segments end up cut early by long runs of them
-                if (j - i > 4 * m_maxNodes) break;
+                if (j - i > 4 * m_maxCost) break;
                 for (const size_t k : nbrs[i]) {
                     if (k < i) {
                         ++cut;
@@ -625,16 +618,22 @@ public:
         AstNodeStmt* stmtsp = nullptr;
         for (size_t i = 0; i < sn.m_outputs.size(); ++i) {
             const PheasantOutput& output = sn.m_outputs[i];
+            FileLine* const flp = output.m_vscp->fileline();
             AstNodeStmt* notifyp = nullptr;
             for (const int consumer : output.m_consumers) {
-                notifyp = AstNode::addNext(notifyp, setFlag(consumer, false));
-            }
-            if (output.m_compared) {
-                FileLine* const flp = output.m_vscp->fileline();
-                AstNodeExpr* const changedp
-                    = new AstNeq{flp, new AstVarRef{flp, output.m_vscp, VAccess::READ},
-                                 new AstVarRef{flp, olds[i], VAccess::READ}};
-                notifyp = new AstIf{flp, changedp, notifyp};
+                if (!output.m_compared) {
+                    notifyp = AstNode::addNext(notifyp, setFlag(consumer, false));
+                    continue;
+                }
+                // Branchless, as the outcome is hard to predict: clean[c] &= (x == old)
+                AstNodeExpr* const samep
+                    = new AstEq{flp, new AstVarRef{flp, output.m_vscp, VAccess::READ},
+                                new AstVarRef{flp, olds[i], VAccess::READ}};
+                AstNodeExpr* const cleanp = flagp(consumer, VAccess::READ);
+                AstAnd* const andp = new AstAnd{flp, cleanp, samep};
+                andp->dtypeFrom(cleanp);
+                notifyp = AstNode::addNext(
+                    notifyp, new AstAssign{flp, flagp(consumer, VAccess::WRITE), andp});
             }
             stmtsp = AstNode::addNext(stmtsp, notifyp);
         }

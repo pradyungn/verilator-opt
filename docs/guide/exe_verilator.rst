@@ -1691,12 +1691,12 @@ Summary:
    With :vlopt:`-E`, disable generation of ``&96;line`` markers and
    blank lines, similar to :command:`gcc -P`.
 
-.. option:: --pheasant-partition-size <value>
+.. option:: --pheasant-partition-size <cost>
 
-   With :vlopt:`-fpheasant`, the largest number of logic blocks in one
-   group that is skipped as a unit when its inputs are unchanged. Smaller
-   groups skip more precisely, larger groups check their inputs less
-   often. Defaults to 20.
+   With :vlopt:`-fpheasant`, the largest estimated cost (in instructions) of
+   the logic in one group that is skipped as a unit when its inputs are
+   unchanged. Smaller groups skip more precisely, larger groups check their
+   inputs less often. Defaults to 500.
 
 .. option:: --pins-bv <width>
 
