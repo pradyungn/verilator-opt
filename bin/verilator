@@ -537,6 +537,7 @@ detailed descriptions of these arguments.
     --output-split-cfuncs <statements>   Split model functions
     --output-split-rtmd <rows>           Split run time model descriptor tables
      -P                         Disable line numbers and blanks with -E
+    --pheasant-min-gate-cost <cost>      Activity gating smallest gated group
     --pheasant-partition-size <cost>     Activity gating group size
     --pins-bv <bits>            Specify types for top-level ports
     --pins-inout-enables        Specify that __en and __out signals be created for inouts

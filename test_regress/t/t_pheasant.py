@@ -11,7 +11,7 @@ import vltest_bootstrap
 
 test.scenarios('vlt')
 
-test.compile(verilator_flags2=['-fpheasant', '--stats'])
+test.compile(verilator_flags2=['-fpheasant', '--stats', '--pheasant-min-gate-cost', '20'])
 
 test.execute()
 

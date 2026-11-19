@@ -63,7 +63,6 @@ using WriteMap = std::unordered_map<AstVarScope*, Parts>;  // Variable -> parts 
 constexpr uint32_t WHOLE = std::numeric_limits<uint32_t>::max();  // Last part of a whole variable
 
 // shortcut: fixed limit; tune once runtime skip rates are measured
-constexpr uint64_t MIN_GATED_COST = 20;  // Gating less than this costs more than it saves
 constexpr int MAX_COMPARE_WIDTH = 256;  // Wider outputs notify their readers on every write
 constexpr size_t MAX_SIBLING_PREDS = 32;  // Rule 3 ignores MTasks with more predecessors
 
@@ -175,8 +174,7 @@ private:
 public:
     // Add the variables 'nodep' accesses to 'reads' and 'writes'. Returns whether it may be
     // skipped while the variables it reads are unchanged.
-    static bool apply(AstNode* nodep, VarScopeSet& reads, WriteMap& writes,
-                      const Options& opts) {
+    static bool apply(AstNode* nodep, VarScopeSet& reads, WriteMap& writes, const Options& opts) {
         OrderPheasantAccessVisitor visitor{reads, writes, opts};
         visitor.iterateConst(nodep);
         return visitor.m_skippable;
@@ -217,6 +215,8 @@ struct PheasantSupernode final {
     bool m_gated;  // Skipped while clean
     uint64_t m_cost;  // Static cost of its logic
     int m_flag = -1;  // Index of its clean flag, if gated
+    bool m_ranUsed = false;  // Gated, and records whether it ran for commits gated on it
+    std::vector<int> m_runIf;  // Commits only: run only if one of these gated supernodes ran
     std::vector<PheasantOutput> m_outputs;  // Its outputs, in a stable order
 };
 
@@ -349,11 +349,12 @@ void checkSoleWriters(const std::vector<PheasantVertex>& vertices,
             if (!vscpParts.first->varp()->isFuncLocal()) varParts[vscpParts.first];
         }
     }
-    const auto addParts = [&](std::vector<Part>& allParts, Parts parts,
-                              const PheasantVertex* gateablep) {
-        mergeParts(parts);
-        for (const auto& part : parts) allParts.push_back({part.first, part.second, gateablep});
-    };
+    const auto addParts
+        = [&](std::vector<Part>& allParts, Parts parts, const PheasantVertex* gateablep) {
+              mergeParts(parts);
+              for (const auto& part : parts)
+                  allParts.push_back({part.first, part.second, gateablep});
+          };
     for (const PheasantVertex& vtx : vertices) {
         for (const auto& vscpParts : vtx.m_writes) {
             const auto it = varParts.find(vscpParts.first);
@@ -375,10 +376,10 @@ void checkSoleWriters(const std::vector<PheasantVertex>& vertices,
         int64_t maxGateableHi = -1;  // Highest end of earlier parts of gateable logic
         const PheasantVertex* maxGateablep = nullptr;  // Gateable writer of that part
         for (const Part& part : parts) {
-            const PheasantVertex* const overlappingp
-                = part.m_gateablep && maxHi >= part.m_lo ? part.m_gateablep
-                  : maxGateableHi >= part.m_lo           ? maxGateablep
-                                                         : nullptr;
+            const PheasantVertex* const overlappingp = part.m_gateablep && maxHi >= part.m_lo
+                                                           ? part.m_gateablep
+                                                       : maxGateableHi >= part.m_lo ? maxGateablep
+                                                                                    : nullptr;
             if (overlappingp) {
                 overlappingp->m_logicp->nodep()->v3error(
                     "Unsupported: -fpheasant with a variable written by combinational logic "
@@ -671,15 +672,64 @@ size_t addFlagsAndOutputs(std::vector<PheasantSupernode>& supernodes,
     return nFlags;
 }
 
+// A commit (AlwaysPost) writes back an unchanged value unless a body writing what it reads ran
+// in this evaluation. Gate each supernode of only commits on its bodies having run, so skipped
+// bodies also skip their commits, and the compares and notifications of those.
+void addCommitGates(std::vector<PheasantSupernode>& supernodes,
+                    const std::vector<PheasantVertex>& vertices, const V3Order::PheasantCtx& ctx) {
+    std::unordered_map<const AstVarScope*, std::vector<size_t>> writers;  // Var -> vertices
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        for (const auto& vscpParts : vertices[i].m_writes) writers[vscpParts.first].push_back(i);
+    }
+    std::vector<std::set<int>> runIf(supernodes.size());
+    std::vector<bool> commitsOnly(supernodes.size(), true);
+    for (const PheasantVertex& vtx : vertices) {
+        const size_t sn = vtx.m_supernode;
+        if (!commitsOnly[sn]) continue;
+        const AstNodeProcedure* const procp = vtx.m_logicp->nodep();
+        bool ok = VN_IS(procp, AlwaysPost) && !supernodes[sn].m_gated;
+        for (const AstVarScope* const vscp : vtx.m_reads) {
+            if (!ok) break;
+            if (isExternallyWritten(vscp, ctx)) ok = false;
+            const auto it = writers.find(vscp);
+            if (it == writers.end()) continue;
+            for (const size_t w : it->second) {
+                const PheasantVertex& wVtx = vertices[w];
+                if (&wVtx == &vtx || VN_IS(wVtx.m_logicp->nodep(), AlwaysPre)) continue;
+                // The body's 'ran' record is only current if it is evaluated with the commit
+                const PheasantSupernode& wSn = supernodes[wVtx.m_supernode];
+                if (wSn.m_flag < 0 || wVtx.m_logicp->domainp() != vtx.m_logicp->domainp()) {
+                    ok = false;
+                    break;
+                }
+                runIf[sn].emplace(wSn.m_flag);
+            }
+        }
+        if (!ok) commitsOnly[sn] = false;
+    }
+    std::unordered_map<int, size_t> flagSupernode;
+    for (size_t i = 0; i < supernodes.size(); ++i) {
+        if (supernodes[i].m_flag >= 0) flagSupernode.emplace(supernodes[i].m_flag, i);
+    }
+    for (size_t i = 0; i < supernodes.size(); ++i) {
+        if (!commitsOnly[i] || runIf[i].empty()) continue;
+        supernodes[i].m_runIf.assign(runIf[i].begin(), runIf[i].end());
+        for (const int flag : runIf[i]) supernodes[flagSupernode.at(flag)].m_ranUsed = true;
+    }
+}
+
 // Emits the logic of the region, gating it by supernode
 class PheasantEmitter final {
     V3OrderCFuncEmitter& m_emitter;  // The underlying function emitter
-    AstVarScope* const m_flagsVscp;  // The clean flags, or nullptr if there are no gated supernodes
+    AstVarScope* const
+        m_flagsVscp;  // The clean flags, or nullptr if there are no gated supernodes
+    AstVarScope* const m_ranVscp;  // Whether each gated supernode ran, or nullptr if unused
     size_t m_nLocals = 0;  // Old value locals created, for unique names
 
-    AstNodeExpr* flagp(int flag, VAccess access) const {
+    AstNodeExpr* flagp(int flag, VAccess access, bool ran = false) const {
         FileLine* const flp = m_flagsVscp->fileline();
-        return new AstArraySel{flp, new AstVarRef{flp, m_flagsVscp, access}, flag};
+        AstVarScope* const vscp = ran ? m_ranVscp : m_flagsVscp;
+        return new AstArraySel{flp, new AstVarRef{flp, vscp, access}, flag};
     }
     AstNodeStmt* setFlag(int flag, bool clean) const {
         FileLine* const flp = m_flagsVscp->fileline();
@@ -700,22 +750,34 @@ class PheasantEmitter final {
     }
 
 public:
-    PheasantEmitter(V3OrderCFuncEmitter& emitter, AstVarScope* flagsVscp)
+    PheasantEmitter(V3OrderCFuncEmitter& emitter, AstVarScope* flagsVscp, AstVarScope* ranVscp)
         : m_emitter{emitter}
-        , m_flagsVscp{flagsVscp} {}
+        , m_flagsVscp{flagsVscp}
+        , m_ranVscp{ranVscp} {}
 
     // Whether 'sn' needs gating or notification code around its logic
     static bool needsCode(const PheasantSupernode& sn) {
-        return sn.m_gated || !sn.m_outputs.empty();
+        return sn.m_gated || !sn.m_runIf.empty() || !sn.m_outputs.empty();
     }
 
     // Start 'sn', whose first logic is 'lVtxp'. Returns the old value locals of its outputs.
     std::vector<AstVarScope*> begin(const PheasantSupernode& sn, const OrderLogicVertex* lVtxp) {
-        AstNodeExpr* const condp
-            = sn.m_gated
-                  ? new AstLogNot{m_flagsVscp->fileline(), flagp(sn.m_flag, VAccess::READ)}
-                  : nullptr;
-        AstCFunc* const funcp = m_emitter.beginSupernode(lVtxp, condp);
+        FileLine* const flp = m_flagsVscp ? m_flagsVscp->fileline() : nullptr;
+        AstNodeExpr* condp = nullptr;
+        AstNodeStmt* prep = nullptr;
+        if (sn.m_gated && sn.m_ranUsed) {
+            // ran[k] = !clean[k]; if (ran[k]) ...
+            prep = new AstAssign{flp, flagp(sn.m_flag, VAccess::WRITE, true),
+                                 new AstLogNot{flp, flagp(sn.m_flag, VAccess::READ)}};
+            condp = flagp(sn.m_flag, VAccess::READ, true);
+        } else if (sn.m_gated) {
+            condp = new AstLogNot{flp, flagp(sn.m_flag, VAccess::READ)};
+        }
+        for (const int flag : sn.m_runIf) {
+            AstNodeExpr* const ranp = flagp(flag, VAccess::READ, true);
+            condp = condp ? new AstLogOr{flp, condp, ranp} : ranp;
+        }
+        AstCFunc* const funcp = m_emitter.beginSupernode(lVtxp, condp, prep);
         AstNodeStmt* stmtsp = sn.m_gated ? setFlag(sn.m_flag, true) : nullptr;
         std::vector<AstVarScope*> olds;
         for (const PheasantOutput& output : sn.m_outputs) {
@@ -906,7 +968,8 @@ V3Order::pheasantCtx(const std::vector<const V3Sched::ProcessList*>& regionLogic
         externalWrites.emplace_back(funcp, std::move(writes));
     }
     for (const auto& procWrites : externalWrites) {
-        for (const auto& vscpParts : procWrites.second) ctx.m_externalWrites.emplace(vscpParts.first);
+        for (const auto& vscpParts : procWrites.second)
+            ctx.m_externalWrites.emplace(vscpParts.first);
     }
     // Externally written variable -> the processes in the region writing it
     std::unordered_map<const AstVarScope*, std::vector<const AstNode*>> regionWriters;
@@ -930,9 +993,10 @@ V3Order::pheasantCtx(const std::vector<const V3Sched::ProcessList*>& regionLogic
             for (const auto& vscpParts : procWrites.second) {
                 const auto it = regionWriters.find(vscpParts.first);
                 if (it == regionWriters.end()) continue;
-                isCopy = std::any_of(
-                    it->second.begin(), it->second.end(),
-                    [&](const AstNode* procp) { return procp->sameTree(procWrites.first); });
+                isCopy
+                    = std::any_of(it->second.begin(), it->second.end(), [&](const AstNode* procp) {
+                          return procp->sameTree(procWrites.first);
+                      });
                 break;
             }
         }
@@ -975,8 +1039,8 @@ AstNodeStmt* V3Order::createSerialPheasant(OrderMoveGraph& moveGraph, const std:
             group.m_domainp = domainp;
             const OrderLogicVertex* const logicp = mVtx.logicp();
             if (!logicp) continue;
-            PheasantVertex pVtx{logicp, {}, {}, true, mtaskp,
-                                V3InstrCount::count(logicp->nodep(), false)};
+            PheasantVertex pVtx{logicp, {},     {},
+                                true,   mtaskp, V3InstrCount::count(logicp->nodep(), false)};
             const bool skippable
                 = OrderPheasantAccessVisitor::apply(logicp->nodep(), pVtx.m_reads, pVtx.m_writes);
             if (const char* const whyNotp = ungatedReason(logicp, skippable, pVtx.m_reads, ctx)) {
@@ -1064,13 +1128,17 @@ AstNodeStmt* V3Order::createSerialPheasant(OrderMoveGraph& moveGraph, const std:
             }
         }
         if (!hasLogic) continue;
-        const bool gated = it->second.m_gated && mtaskp->cost() >= MIN_GATED_COST;
+        const bool gated
+            = it->second.m_gated
+              && mtaskp->cost() >= static_cast<uint32_t>(v3Global.opt.pheasantMinGateCost());
         if (it->second.m_gated && !gated) ungatedCost["small"] += mtaskp->cost();
         mtaskSupernode.emplace(mtaskp, supernodes.size());
         supernodes.push_back({gated, mtaskp->cost()});
     }
     const size_t nFlags = addFlagsAndOutputs(supernodes, vertices);
+    addCommitGates(supernodes, vertices, ctx);
     AstVarScope* flagsVscp = nullptr;
+    AstVarScope* ranVscp = nullptr;
     if (nFlags) {
         AstNetlist* const netlistp = v3Global.rootp();
         FileLine* const flp = netlistp->topScopep()->fileline();
@@ -1080,16 +1148,21 @@ AstNodeStmt* V3Order::createSerialPheasant(OrderMoveGraph& moveGraph, const std:
         netlistp->typeTablep()->addTypesp(dtypep);
         // A temporary, so zeroed (dirty) on construction
         flagsVscp = netlistp->topScopep()->createTemp("__V" + tag + "PheasantClean", dtypep);
+        const bool ranUsed = std::any_of(supernodes.begin(), supernodes.end(),
+                                         [](const PheasantSupernode& sn) { return sn.m_ranUsed; });
+        if (ranUsed) {
+            ranVscp = netlistp->topScopep()->createTemp("__V" + tag + "PheasantRan", dtypep);
+        }
     }
 
     OrderMoveGraphSerializer serializer{moveGraph};
     V3OrderCFuncEmitter emitter{moveGraph.orderGraph().trigVscp(), tag, slow};
-    PheasantEmitter pheasantEmitter{emitter, flagsVscp};
+    PheasantEmitter pheasantEmitter{emitter, flagsVscp, ranVscp};
     OrderMoveDomScope* prevDomScopep = nullptr;
     for (LogicMTask* const mtaskp : order) {
         const auto it = mtaskSupernode.find(mtaskp);
-        const PheasantSupernode* const snp = it != mtaskSupernode.end() ? &supernodes[it->second]
-                                                                        : nullptr;
+        const PheasantSupernode* const snp
+            = it != mtaskSupernode.end() ? &supernodes[it->second] : nullptr;
         const bool needsCode = snp && PheasantEmitter::needsCode(*snp);
         bool begun = false;
         std::vector<AstVarScope*> olds;

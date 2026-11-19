@@ -389,6 +389,7 @@ private:
     int         m_outputSplit = 20000;  // main switch: --output-split
     int         m_outputSplitCFuncs = -1;  // main switch: --output-split-cfuncs
     int         m_outputSplitRtmdLog2 = 14;  // main switch: --output-split-rtmd, log2 of it
+    int         m_pheasantMinGateCost = 300;  // main switch: --pheasant-min-gate-cost
     int         m_pheasantPartitionSize = 500;  // main switch: --pheasant-partition-size
     int         m_pinsBv = 65;       // main switch: --pins-bv
     int         m_preprocTokenLimit = 40000; // main switch: --preproc-token-limit
@@ -709,6 +710,7 @@ public:
     uint32_t outputSplitRtmdLog2() const { return m_outputSplitRtmdLog2; }
     int outputGroups() const { return m_outputGroups; }
     int64_t outputGroupsSize() const { return m_outputGroupsSize; }
+    int pheasantMinGateCost() const { return m_pheasantMinGateCost; }
     int pheasantPartitionSize() const { return m_pheasantPartitionSize; }
     int pinsBv() const VL_MT_SAFE { return m_pinsBv; }
     int reloopLimit() const { return m_reloopLimit; }

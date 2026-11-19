@@ -1691,6 +1691,12 @@ Summary:
    With :vlopt:`-E`, disable generation of ``&96;line`` markers and
    blank lines, similar to :command:`gcc -P`.
 
+.. option:: --pheasant-min-gate-cost <cost>
+
+   With :vlopt:`-fpheasant`, the smallest estimated cost of a group that is
+   skipped when its inputs are unchanged. Checking and notifying a smaller
+   group costs more than skipping it saves. Defaults to 300.
+
 .. option:: --pheasant-partition-size <cost>
 
    With :vlopt:`-fpheasant`, the largest estimated cost (in instructions) of

@@ -1731,6 +1731,7 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     });
 
     DECL_OPTION("-P", Set, &m_preprocNoLine);
+    DECL_OPTION("-pheasant-min-gate-cost", Set, &m_pheasantMinGateCost);
     DECL_OPTION("-pheasant-partition-size", CbVal, [this, fl](const char* valp) {
         m_pheasantPartitionSize = std::atoi(valp);
         if (m_pheasantPartitionSize < 1) {

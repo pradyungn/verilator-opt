@@ -128,8 +128,10 @@ public:
 
     // Start emitting a supernode starting with 'lVtxp': all logic up to endSupernode goes into
     // one function. With 'condp', the logic goes into a function of its own, called under
-    // 'if (condp)' in that function, and addStmts adds under the 'if'. Returns the outer function.
-    AstCFunc* beginSupernode(const OrderLogicVertex* lVtxp, AstNodeExpr* condp) {
+    // 'if (condp)' in that function, after 'prep', and addStmts adds under the 'if'. Returns the
+    // outer function.
+    AstCFunc* beginSupernode(const OrderLogicVertex* lVtxp, AstNodeExpr* condp,
+                             AstNodeStmt* prep = nullptr) {
         UASSERT_OBJ(!m_inSupernode, lVtxp->nodep(), "Supernodes cannot nest");
         UASSERT_OBJ(!lVtxp->nodep()->isSuspendable(), lVtxp->nodep(),
                     "Suspendable logic cannot be in a supernode");
@@ -138,6 +140,7 @@ public:
         ensureFunction(lVtxp->nodep()->fileline(), lVtxp);
         m_inSupernode = true;
         if (condp) {
+            if (prep) m_funcp->addStmtsp(prep);
             m_gatep = new AstIf{condp->fileline(), condp};
             m_funcp->addStmtsp(m_gatep);
             FileLine* const flp = lVtxp->nodep()->fileline();
