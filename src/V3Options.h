@@ -389,6 +389,7 @@ private:
     int         m_outputSplit = 20000;  // main switch: --output-split
     int         m_outputSplitCFuncs = -1;  // main switch: --output-split-cfuncs
     int         m_outputSplitRtmdLog2 = 14;  // main switch: --output-split-rtmd, log2 of it
+    int         m_pheasantPartitionSize = 20;  // main switch: --pheasant-partition-size
     int         m_pinsBv = 65;       // main switch: --pins-bv
     int         m_preprocTokenLimit = 40000; // main switch: --preproc-token-limit
     int         m_publicDepth = 0;   // main switch: --public-depth
@@ -481,6 +482,8 @@ private:
     bool m_fLocalize;    // main switch: -fno-localize: convert temps to local variables
     bool m_fMergeCond;   // main switch: -fno-merge-cond: merge conditionals
     bool m_fMergeCondMotion = true; // main switch: -fno-merge-cond-motion: perform code motion
+    bool m_fPheasant = false;  // main switch: -fpheasant: activity gating of 'nba' logic
+    bool m_fPheasantGraphStream = false;  // main switch: -fpheasant-graphstream
     bool m_fReloop;      // main switch: -fno-reloop: reform loops
     bool m_fReorder;     // main switch: -fno-reorder: reorder assignments in blocks
     bool m_fSlice = true;  // main switch: -fno-slice: array assignment slicing
@@ -706,6 +709,7 @@ public:
     uint32_t outputSplitRtmdLog2() const { return m_outputSplitRtmdLog2; }
     int outputGroups() const { return m_outputGroups; }
     int64_t outputGroupsSize() const { return m_outputGroupsSize; }
+    int pheasantPartitionSize() const { return m_pheasantPartitionSize; }
     int pinsBv() const VL_MT_SAFE { return m_pinsBv; }
     int reloopLimit() const { return m_reloopLimit; }
     int replicationLimit() const { return m_replicationLimit; }
@@ -839,6 +843,8 @@ public:
     bool fLocalize() const { return m_fLocalize; }
     bool fMergeCond() const { return m_fMergeCond; }
     bool fMergeCondMotion() const { return m_fMergeCondMotion; }
+    bool fPheasant() const { return m_fPheasant; }
+    bool fPheasantGraphStream() const { return m_fPheasantGraphStream; }
     bool fReloop() const { return m_fReloop; }
     bool fReorder() const { return m_fReorder; }
     bool fSlice() const { return m_fSlice; }

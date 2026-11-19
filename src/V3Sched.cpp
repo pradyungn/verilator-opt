@@ -821,6 +821,18 @@ void schedule(AstNetlist* netlistp) {
         V3Stats::statsStage("sched-replicate");
     }
 
+    // Pheasant gates 'nba' logic using only the writes made in the 'nba' region, so needs what
+    // all other logic writes. Gather it before ordering the other regions consumes their logic.
+    const bool pheasant = v3Global.opt.fPheasant() && !v3Global.opt.mtasks();
+    V3Order::PheasantCtx pheasantCtx;
+    if (pheasant) {
+        pheasantCtx = V3Order::pheasantCtx(
+            {&logicRegions.m_nba, &logicReplicas.m_nba},
+            {&logicRegions.m_pre, &logicRegions.m_act, &logicRegions.m_obs, &logicRegions.m_react,
+             &logicReplicas.m_ico, &logicReplicas.m_act, &logicReplicas.m_obs,
+             &logicReplicas.m_react, &timingKit.m_procList});
+    }
+
     // Step 9: Create the input combinational logic
     createIcoRegion(netlistp, staticp, senExprBuilder, logicReplicas.m_ico, virtIfaceTriggers,
                     cgRefBindings);
@@ -907,9 +919,9 @@ void schedule(AstNetlist* netlistp) {
         // Add the trigger indices of the input logic
         for (ProcessList* procListp : logic) addTriggerIndices(*procListp, trigKit, false);
 
-        AstCFunc* const funcp
-            = V3Order::order(logic, trigKit, trigVscp, cgRefBindings, name,
-                             name == "nba" && v3Global.opt.mtasks(), false, externalTriggers);
+        AstCFunc* const funcp = V3Order::order(
+            logic, trigKit, trigVscp, cgRefBindings, name, name == "nba" && v3Global.opt.mtasks(),
+            false, externalTriggers, name == "nba" && pheasant ? &pheasantCtx : nullptr);
 
         return {trigVscp, funcp};
     };

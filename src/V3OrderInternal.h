@@ -53,6 +53,9 @@ AstNodeStmt* createSerial(OrderMoveGraph& moveGraph, const std::string& tag, boo
 
 AstNodeStmt* createParallel(OrderMoveGraph& moveGraph, const std::string& tag, bool slow);
 
+AstNodeStmt* createSerialPheasant(OrderMoveGraph& moveGraph, const std::string& tag, bool slow,
+                                  const PheasantCtx& pheasantCtx);
+
 };  // namespace V3Order
 
 #endif  // Guard

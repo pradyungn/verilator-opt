@@ -54,6 +54,10 @@ class V3OrderCFuncEmitter final {
     }();
     // Current function being populated
     AstCFunc* m_funcp = nullptr;
+    // The AstIf gating the current supernode, which its statements go under, if gated
+    AstIf* m_gatep = nullptr;
+    // Whether emitting a supernode, which must stay in one function
+    bool m_inSupernode = false;
     // Function ordinals to ensure unique names
     std::map<std::pair<AstNodeModule*, std::string>, unsigned> m_funcNums;
     // The resulting ordered CFuncs with the trigger conditions needed to call them
@@ -79,10 +83,69 @@ public:
     VL_UNCOPYABLE(V3OrderCFuncEmitter);
     VL_UNMOVABLE(V3OrderCFuncEmitter);
 
+    // Create a new function for the given logic if there is no current one
+    void ensureFunction(FileLine* flp, const OrderLogicVertex* lVtxp) {
+        if (m_funcp) return;
+        UASSERT(!m_size, "Should have used forceNewFunction");
+        AstNodeProcedure* const procp = lVtxp->nodep();
+        AstScope* const scopep = lVtxp->scopep();
+        AstNodeModule* const modp = scopep->modp();
+        const std::string name = cfuncName(flp, scopep, modp, lVtxp);
+        m_funcp = new AstCFunc{flp, name, scopep, procp->isSuspendable() ? "VlCoroutine" : ""};
+        if (procp->needsVlProcess()) m_funcp->setNeedsVlProcess();
+        m_funcp->isStatic(false);
+        m_funcp->isLoose(true);
+        m_funcp->slow(m_slow);
+        scopep->addBlocksp(m_funcp);
+        // Record function and sensitivity to call it with
+        m_result.emplace_back(m_funcp, lVtxp->domainp());
+    }
+
+    // Add statements to the current function, under the supernode gate if there is one
+    void addStmts(AstNodeStmt* stmtsp) {
+        if (m_gatep) {
+            m_gatep->addThensp(stmtsp);
+        } else {
+            m_funcp->addStmtsp(stmtsp);
+        }
+        // If splitting, add in the size of the code we just added
+        if (m_split) {
+            for (AstNode* nodep = stmtsp; nodep; nodep = nodep->nextp()) {
+                m_size += nodep->nodeCount();
+            }
+        }
+    }
+
     // Force the creation of a new function
     void forceNewFunction() {
+        UASSERT(!m_inSupernode, "Cannot split a supernode");
         m_size = 0;
         m_funcp = nullptr;
+    }
+
+    // Start emitting a supernode starting with 'lVtxp': all logic up to endSupernode goes into
+    // one function, under 'condp' if not nullptr. Returns that function.
+    AstCFunc* beginSupernode(const OrderLogicVertex* lVtxp, AstNodeExpr* condp) {
+        UASSERT_OBJ(!m_inSupernode, lVtxp->nodep(), "Supernodes cannot nest");
+        UASSERT_OBJ(!lVtxp->nodep()->isSuspendable(), lVtxp->nodep(),
+                    "Suspendable logic cannot be in a supernode");
+        if (v3Global.opt.profCFuncs() || m_size >= m_splitSize) forceNewFunction();
+        if (!m_result.empty() && m_result.back().second != lVtxp->domainp()) forceNewFunction();
+        ensureFunction(lVtxp->nodep()->fileline(), lVtxp);
+        m_inSupernode = true;
+        if (condp) {
+            m_gatep = new AstIf{condp->fileline(), condp};
+            m_funcp->addStmtsp(m_gatep);
+        }
+        return m_funcp;
+    }
+
+    // Finish the current supernode, ending it with the given statements (may be nullptr)
+    void endSupernode(AstNodeStmt* stmtsp) {
+        UASSERT(m_inSupernode, "Not in a supernode");
+        if (stmtsp) addStmts(stmtsp);
+        m_gatep = nullptr;
+        m_inSupernode = false;
     }
 
     // Retrieve list of statements which when executed will call the constructed functions
@@ -128,15 +191,19 @@ public:
 
         // Some properties to consider
         const bool suspendable = procp->isSuspendable();
-        const bool needsVlProcess = procp->needsVlProcess();
 
-        // Put suspendable processes into individual functions on their own
-        if (suspendable) forceNewFunction();
-        // When profCFuncs, create a new function for each logic vertex
-        if (v3Global.opt.profCFuncs()) forceNewFunction();
-        // If the new domain is different, force a new function as it needs to
-        // be called under different trigger conditions
-        if (!m_result.empty() && m_result.back().second != domainp) forceNewFunction();
+        if (m_inSupernode) {
+            UASSERT_OBJ(m_result.back().second == domainp, procp,
+                        "Supernode logic must have one domain");
+        } else {
+            // Put suspendable processes into individual functions on their own
+            if (suspendable) forceNewFunction();
+            // When profCFuncs, create a new function for each logic vertex
+            if (v3Global.opt.profCFuncs()) forceNewFunction();
+            // If the new domain is different, force a new function as it needs to
+            // be called under different trigger conditions
+            if (!m_result.empty() && m_result.back().second != domainp) forceNewFunction();
+        }
 
         // Process the procedure per statement, so we can split CFuncs within it
         AstNodeStmt* const headp = procp->stmtsp();
@@ -149,28 +216,13 @@ public:
             nextp = VN_AS(currp->nextp(), NodeStmt);
             // Unlink the current statement from the next statement (if any)
             if (nextp) nextp->unlinkFrBackWithNext();
-            // Split the function if too large, but don't split suspendable processes
-            if (!suspendable && m_size >= m_splitSize) forceNewFunction();
+            // Split the function if too large, but don't split suspendable processes or
+            // supernodes
+            if (!suspendable && !m_inSupernode && m_size >= m_splitSize) forceNewFunction();
             // Create a new function if we don't have a current one
-            if (!m_funcp) {
-                UASSERT_OBJ(!m_size, currp, "Should have used forceNewFunction");
-                FileLine* const flp = currp->fileline();
-                AstScope* const scopep = lVtxp->scopep();
-                AstNodeModule* const modp = scopep->modp();
-                const std::string name = cfuncName(flp, scopep, modp, lVtxp);
-                m_funcp = new AstCFunc{flp, name, scopep, suspendable ? "VlCoroutine" : ""};
-                if (needsVlProcess) m_funcp->setNeedsVlProcess();
-                m_funcp->isStatic(false);
-                m_funcp->isLoose(true);
-                m_funcp->slow(m_slow);
-                scopep->addBlocksp(m_funcp);
-                // Record function and sensitivity to call it with
-                m_result.emplace_back(m_funcp, domainp);
-            }
+            ensureFunction(currp->fileline(), lVtxp);
             // Add the code to the current function
-            m_funcp->addStmtsp(currp);
-            // If splitting, add in the size of the code we just added
-            if (m_split) m_size += currp->nodeCount();
+            addStmts(currp);
         }
         // Put suspendable processes into individual functions on their own
         if (suspendable) forceNewFunction();

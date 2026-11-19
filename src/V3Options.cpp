@@ -1575,6 +1575,8 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     DECL_OPTION("-fmerge-const-pool", CbFOnOff, [fl](bool) {
         fl->v3warn(DEPRECATED, "Option '-fno-merge-const-pool' is deprecated and has no effect");
     });
+    DECL_OPTION("-fpheasant", FOnOff, &m_fPheasant);
+    DECL_OPTION("-fpheasant-graphstream", FOnOff, &m_fPheasantGraphStream);
     DECL_OPTION("-freloop", FOnOff, &m_fReloop);
     DECL_OPTION("-freorder", FOnOff, &m_fReorder);
     DECL_OPTION("-fslice", FOnOff, &m_fSlice);
@@ -1729,6 +1731,12 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     });
 
     DECL_OPTION("-P", Set, &m_preprocNoLine);
+    DECL_OPTION("-pheasant-partition-size", CbVal, [this, fl](const char* valp) {
+        m_pheasantPartitionSize = std::atoi(valp);
+        if (m_pheasantPartitionSize < 1) {
+            fl->v3fatal("--pheasant-partition-size must be >= 1: " << valp);
+        }
+    });
     DECL_OPTION("-pins64", CbCall, [this]() { m_pinsBv = 65; });
     DECL_OPTION("-no-pins64", CbCall, [this]() { m_pinsBv = 33; });
     DECL_OPTION("-pins-bv", CbVal, [this, fl](const char* valp) {

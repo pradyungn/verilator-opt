@@ -327,6 +327,7 @@ RAW_OBJS_PCH_ASTNOMT = \
   V3OrderMTaskFixHazards.o \
   V3OrderMTaskGraph.o \
   V3OrderParallel.o \
+  V3OrderPheasant.o \
   V3OrderProcessDomains.o \
   V3OrderSerial.o \
   V3Outline.o \

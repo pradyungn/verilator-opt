@@ -106,7 +106,9 @@ AstCFunc* V3Order::order(const std::vector<V3Sched::ProcessList*>& logic,  //
                          const string& tag,  //
                          bool parallel,  //
                          bool slow,  //
-                         const ExternalTriggersProvider& externalTriggers) {
+                         const ExternalTriggersProvider& externalTriggers,
+                         const PheasantCtx* pheasantCtxp) {
+    UASSERT(!parallel || !pheasantCtxp, "Pheasant only supports serial ordering");
     // Build the OrderGraph
     const std::unique_ptr<OrderGraph> graph
         = buildOrderGraph(trigKit, trigVscp, logic, cgRefBindings, parallel);
@@ -124,6 +126,8 @@ AstCFunc* V3Order::order(const std::vector<V3Sched::ProcessList*>& logic,  //
     if (!moveGraphp->empty()) {
         if (parallel) {
             stmtsp = createParallel(*moveGraphp, tag, slow);
+        } else if (pheasantCtxp) {
+            stmtsp = createSerialPheasant(*moveGraphp, tag, slow, *pheasantCtxp);
         } else {
             stmtsp = createSerial(*moveGraphp, tag, slow);
         }

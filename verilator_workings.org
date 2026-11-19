@@ -1,0 +1,419 @@
+#+title: How a Verilated Design Runs
+#+startup: overview
+#+options: toc:2 num:t
+
+* Mental model
+
+Verilator compiles most scheduling decisions ahead of time. At runtime, it detects events, executes preordered blocks of C++, and repeats only where necessary until the current simulation time is settled.
+
+It does not generally maintain an event-queue entry for every signal assignment. Most ordinary RTL becomes statically ordered computations gated by event-domain trigger bits. Timing constructs and some behavioral nonblocking assignments do require runtime scheduling structures.
+
+This document describes the development version built in this repository:
+
+#+begin_example
+Verilator 5.055 devel rev v5.054-318-g02c187bd0
+#+end_example
+
+The concrete generated-code examples come from the RTLmeter case =BlackParrot:1x1:hello=.
+
+* Two loops: advancing time and settling a time slot
+
+** Outer loop: advance simulation time
+
+The BlackParrot executable's generated =Vsim__main.cpp= essentially does:
+
+#+begin_src c++
+while (!context->gotFinish()) {
+    model->eval();                         // Finish work at current time
+    if (!model->eventsPending()) break;
+    context->time(model->nextTimeSlot());   // Advance to next delayed event
+}
+model->final();
+#+end_src
+
+=eval()= does not mean "execute one clock cycle." It means "evaluate the design at the current time."
+
+A call may handle a clock edge, an asynchronous reset, a delayed testbench process, or just changed inputs. The outer driver advances simulation time; the internal evaluation loop does not.
+
+For a C++ testbench that drives clocks directly, the testbench chooses when to change inputs, clocks, and simulation time. With =--timing=, =eventsPending()= and =nextTimeSlot()= expose pending delayed events. This BlackParrot build uses a generated timing-aware driver.
+
+** Inner loop: settle the current time
+
+Within =eval()=, Verilator may perform multiple rounds of work without advancing time:
+
+#+begin_example
+event occurs
+  -> execute affected logic
+  -> signals change
+  -> possibly discover another event
+  -> execute more logic
+  -> stop when no scheduled work remains
+#+end_example
+
+These iterations are not extra clock cycles.
+
+* Initialization happens once
+
+On the first evaluation:
+
+#+begin_example
+static variable initializers
+    |
+    v
+initial blocks start executing
+    |
+    v
+combinational logic settles
+#+end_example
+
+The generated entry points are conceptually:
+
+#+begin_src c++
+evalStatic();
+evalInitial();
+while (evalStl(/* first-iteration information */)) {}
+#+end_src
+
+An =initial= process containing timing controls starts running and suspends when it reaches an unsatisfied wait, event control, or delay.
+
+This initialization is distinct from RTL reset. A synchronous reset still requires the appropriate clock edge.
+
+At the end of simulation, the driver's explicit =final()= call runs SystemVerilog =final= blocks. That is separate from the postponed work at the end of each evaluation.
+
+* Evaluation order within a time slot
+
+The actual loop lives in [[file:include/verilated.cpp::4240][VerilatedEvalLoop::evalImpl()]]. In this version, the nested loops live in the runtime library, not in a generated monolithic evaluation function. The generated model exposes design-specific region entry points to that library.
+
+Omitting initialization, bookkeeping, profiling, and convergence counters, its structure is:
+
+#+begin_src c++
+evalSample();                         // Capture sampled values
+
+while (evalIco(/* first-iteration information */)) {}
+
+do {
+    do {
+        do {
+            do {
+                while (evalAct()) {}  // Active work and derived-clock discovery
+            } while (evalInact());    // #0 work, when supported/enabled
+        } while (evalNba());          // Remaining logic and NBA commits
+    } while (evalObs());              // Observed-region work
+} while (evalReact());                // Reactive-region work
+
+evalPostponed();                       // End-of-time-slot work
+#+end_src
+
+The nesting matters. If NBA evaluation executes work, the runtime goes back through Active before trying NBA again. Likewise, later regions can cause earlier regions to run again.
+
+Each region entry point returns whether it executed work. Empty regions immediately return false. The runtime checks convergence limits to detect regions that never settle.
+
+** Region responsibilities
+
+| Region | Main purpose |
+|--------+--------------|
+| =sample= | Capture values needed by sampled expressions |
+| =ico= | Recompute combinational logic affected by externally changed primary inputs |
+| =act= | Discover/process events; compute logic needed to resolve derived clocks; resume timed processes |
+| =inact= | Process supported zero-delay =#0= scheduling |
+| =nba= | Execute remaining ordered logic, commit nonblocking assignments, and propagate their consequences |
+| =obs= | Observed-region constructs, where present |
+| =react= | Reactive-region constructs/actions, where present |
+| =postponed= | End-of-time-slot operations such as postponed reporting |
+
+Verilator's internal =act= and =nba= partitions are not identical to the SystemVerilog scheduling regions with those names.
+
+In particular, =nba= contains more than NBA assignments: it can contain ordinary sequential process bodies and combinational logic too. The names describe internal scheduling partitions, not a one-to-one classification of source-language statements.
+
+The generated BlackParrot model has no substantive =ico=, =obs=, =react=, or =postponed= work. Its inactive entry point rejects an executed =#0= delay because the build disabled zero-delay scheduling. The entry points still exist.
+
+* Why Active runs before NBA
+
+Consider a combinationally derived clock:
+
+#+begin_src systemverilog
+assign gated_clk = clk & enable;
+
+always_ff @(posedge gated_clk)
+    q <= d;
+#+end_src
+
+Verilator needs to discover the =gated_clk= edge before committing updates associated with that event.
+
+The order is therefore:
+
+1. Detect changes/events.
+2. Execute Active-partition logic that computes derived clocks.
+3. Repeat Active until those events have been discovered.
+4. Execute NBA-partition work.
+
+The Active partition does not commit NBA updates. Otherwise an early register update could corrupt the values another same-time process should observe.
+
+If an NBA update subsequently causes another clock edge, the outer NBA loop returns to Active to discover it.
+
+The compiler partitions into =act= the logic needed to compute explicit sensitivity expressions through Active-region updates, including blocking and continuous assignments. The other ordered work goes into =nba=, with necessary combinational replication between regions.
+
+See [[file:docs/internals.rst][the scheduling sections of docs/internals.rst]] and [[file:src/V3SchedPartition.cpp][src/V3SchedPartition.cpp]].
+
+* How triggers select work
+
+An edge detector conceptually looks like:
+
+#+begin_src c++
+const bool posedge_clk = clk && !previous_clk;
+previous_clk = clk;
+#+end_src
+
+Verilator packs event conditions into bit vectors such as:
+
+#+begin_example
+__VactTriggered
+__VnbaTriggered
+#+end_example
+
+During Active evaluation, events are accumulated for subsequent NBA evaluation:
+
+#+begin_src c++
+nba_triggers |= act_triggers;
+#+end_src
+
+The generated dispatcher then contains tests such as:
+
+#+begin_src c++
+if (nba_triggers & CLOCK_EVENT_MASK) {
+    sequential_chunk_0();
+    sequential_chunk_1();
+    combinational_chunk_0();
+}
+#+end_src
+
+These are event-domain triggers, not necessarily "this exact signal changed" flags.
+
+For example, combinational logic downstream of registers on a particular clock may run whenever that clock fires, even if the registers retain their values. This avoids checking every intermediate signal individually.
+
+The saved previous values prevent an unchanged clock level from being mistaken for a new edge on each evaluation-loop iteration. Explicit change triggers are also used where necessary, including combinational-cycle handling.
+
+The trigger-construction implementation is in [[file:src/V3SchedTrigger.cpp][src/V3SchedTrigger.cpp]].
+
+* Execution order inside a region
+
+The order is dependency order, not module hierarchy or RTL file order.
+
+Verilator constructs a graph representing relationships such as:
+
+#+begin_example
+logic reads variable
+logic writes variable
+logic depends on an event
+old value must be consumed before overwrite
+#+end_example
+
+It orders operations to preserve the necessary relationships.
+
+** The settled-combinational invariant
+
+Consider:
+
+#+begin_src systemverilog
+always_comb d = q + 2;
+always_ff @(posedge clk) q <= d;
+#+end_src
+
+Suppose the settled values are:
+
+#+begin_example
+q = 5
+d = 7
+#+end_example
+
+On the clock edge, the effective order is:
+
+#+begin_example
+consume old d = 7
+update q to 7
+recompute d = 9
+#+end_example
+
+The next-state expression need not be recomputed before every edge: its value was already made consistent at the end of the preceding evaluation.
+
+Externally changed inputs are handled by =ico= before edge-processing work. This does not mean all combinational logic runs before all sequential logic; much combinational work runs after the register updates that drive it.
+
+The invariant that combinationally driven values are already settled is central to Verilator's ordering algorithm.
+
+Independent operations can be ordered arbitrarily. Designs with genuine SystemVerilog races should not rely on the particular C++ order chosen. Within a process, the compiler must preserve the source semantics, even when it can legally transform the implementation.
+
+See [[file:src/V3Order.cpp][src/V3Order.cpp]] and its related graph-building code.
+
+* Nonblocking assignments and in-place storage
+
+Nonblocking assignments do not require two complete copies of the design.
+
+For example:
+
+#+begin_src systemverilog
+always_ff @(posedge clk) begin
+    a <= b;
+    b <= a;
+end
+#+end_src
+
+requires preserving old values. A conceptual lowering is:
+
+#+begin_src c++
+next_a = a;       // Initialize shadows
+next_b = b;
+
+next_a = b;       // Evaluate RHS using old state
+next_b = a;
+
+a = next_a;       // Commit
+b = next_b;
+#+end_src
+
+[[file:src/V3Delayed.cpp][V3Delayed]] creates the equivalent machinery, including =__Vdly__*= temporaries and specially scheduled pre/post operations.
+
+Later passes can eliminate unnecessary shadows. For example:
+
+#+begin_src systemverilog
+a <= b;
+b <= c;
+#+end_src
+
+can sometimes become:
+
+#+begin_src c++
+a = b;
+b = c;
+#+end_src
+
+because this order consumes old =b= before overwriting it. Whether that transformation is legal depends on all other readers and writers, not just those two statements.
+
+Thus the generated model uses ordinary in-place C++ storage, with temporary snapshots only where required. There is no universal "swap current and next model" operation.
+
+More complicated NBAs, especially dynamically targeted behavioral updates, can use runtime queues instead of scalar shadows. =V3Delayed= chooses an implementation scheme based on the target variable and its uses.
+
+[[file:src/V3LifePost.cpp][V3LifePost]] removes NBA shadows when it can prove that the resulting direct updates preserve old-value and new-value reads.
+
+* Combinational cycles and convergence
+
+Most acyclic combinational logic is evaluated once in dependency order.
+
+For a dependency cycle, Verilator cannot find a simple topological ordering. It instead:
+
+1. Chooses dependencies on which to break the cycle.
+2. Adds change-detection triggers for those signals.
+3. Executes the ordered logic.
+4. Repeats if those signals changed.
+
+This is the generated hybrid logic. Such scheduling cycles can arise even in realizable circuits because the scheduling graph initially treats processes as units; splitting processes can remove some apparent cycles.
+
+A convergence limit catches logic that never settles. Verilator does not repeatedly evaluate every signal and compare two whole-model copies.
+
+See [[file:src/V3SchedAcyclic.cpp][src/V3SchedAcyclic.cpp]].
+
+* Timing controls and coroutines
+
+With =--timing=, suspendable processes become C++ coroutines. Timing controls become =co_await= operations on runtime schedulers.
+
+Examples include:
+
+- A delay waits on the delay scheduler until the required simulation time.
+- An event control waits on a trigger scheduler.
+- A =wait= condition can become a loop that tests the condition and suspends until a relevant change.
+- Fork/join constructs use additional synchronization machinery.
+
+These schedulers are integrated with the statically compiled regions. A special trigger indicates that delayed work is ready at the current time. Active evaluation readies and resumes eligible coroutines, and the compiler associates their writes with the appropriate trigger domains so downstream combinational work is scheduled.
+
+A resumed coroutine runs until it next suspends or completes. This is different from scheduling a separate runtime event for each ordinary RTL assignment.
+
+See [[file:src/V3Timing.cpp][src/V3Timing.cpp]], [[file:src/V3SchedTiming.cpp][src/V3SchedTiming.cpp]], and [[file:include/verilated_timing.h][include/verilated_timing.h]].
+
+* How the compilation pipeline creates the runtime
+
+The overall pass order is visible in [[file:src/Verilator.cpp][src/Verilator.cpp]]. The following is an architectural map; the actual pipeline interleaves several optimization and cleanup passes.
+
+| Compilation stage | Runtime consequence |
+|-------------------+---------------------|
+| Linking, =V3Param=, =V3Width= | Resolve hierarchy, specialize parameters/generates, and determine concrete widths; runtime elaboration is unnecessary |
+| =V3Case=, constant folding, =V3Split=, DFG optimization | Produce optimized computations; eliminate signals, share expressions, and split independent logic; recognizable FSM structure can disappear into selection logic |
+| =V3Active= | Classify/group processes by sensitivity: combinational versus explicitly event-triggered logic |
+| =V3Timing= | Lower delays, event waits, and suspendable processes into C++ coroutine operations |
+| =V3Delayed= | Lower nonblocking assignments into RHS evaluation, shadows/queues, and specially scheduled commits |
+| =V3Sched= | Build regions, break combinational cycles, partition Active/NBA work, replicate required combinational logic, and construct triggers |
+| =V3Order=, called by =V3Sched= | Establish dependency order within each region and assign combinational work to its driving event domains |
+| =V3LifePost= and later cleanup | Remove unnecessary NBA shadows, localize temporaries, and combine/integrate functions |
+| =V3EmitC*= | Emit model storage, region entry points, trigger tests, and ordered C++ functions |
+| GCC/Clang | Compile the C++ into machine code; do not decide SystemVerilog scheduling |
+
+** Selected pass locations in this checkout
+
+| Operation | Location |
+|-----------+----------|
+| Parameter/generate specialization | [[file:src/Verilator.cpp::187][src/Verilator.cpp:187]] |
+| Width/type resolution | [[file:src/Verilator.cpp::219][src/Verilator.cpp:219]] |
+| End of elaboration | [[file:src/Verilator.cpp::233][src/Verilator.cpp:233]] |
+| Case lowering | [[file:src/Verilator.cpp::389][src/Verilator.cpp:389]] |
+| Active classification | [[file:src/Verilator.cpp::413][src/Verilator.cpp:413]] |
+| DFG optimization | [[file:src/Verilator.cpp::448][src/Verilator.cpp:448]] |
+| Timing lowering | [[file:src/Verilator.cpp::476][src/Verilator.cpp:476]] |
+| NBA lowering | [[file:src/Verilator.cpp::481][src/Verilator.cpp:481]] |
+| Scheduling | [[file:src/Verilator.cpp::494][src/Verilator.cpp:494]] |
+| NBA-shadow elimination | [[file:src/Verilator.cpp::505][src/Verilator.cpp:505]] |
+| Model emission | [[file:src/Verilator.cpp::660][src/Verilator.cpp:660]] |
+
+=V3Sched= may replicate combinational logic into multiple regions when it must respond to updates originating in each. Consequently, the same RTL computation can appear at more than one generated location.
+
+The runtime library supplies the nested region loops; the generated code supplies the design-specific work inside them.
+
+* Concrete BlackParrot landmarks
+
+Generated files are under:
+
+#+begin_example
+../david/rtlmeter/work-verilator-dev/BlackParrot/1x1/compile-0/obj_dir/
+#+end_example
+
+The path above is relative to this repository root.
+
+| File/location | Responsibility |
+|---------------+----------------|
+| =Vsim__main.cpp= | Advance time to the next delayed event |
+| =Vsim.cpp:63= | =eval_step()= invokes the runtime evaluation loop |
+| =Vsim___024root__0.cpp:128= | Active evaluation and accumulation of NBA triggers |
+| =Vsim___024root__0.cpp:726= | Compute edge/change/timing triggers |
+| =Vsim___024root__0.cpp:240= | Dispatch NBA work and clear consumed triggers |
+| =Vsim___024root__7.cpp:254= | Ordered NBA-region dispatcher |
+| =Vsim___024root__2.cpp:5456= | CCE FSM state update |
+
+For the main positive clock edge, the dispatcher explicitly calls the following functions in order, with names abbreviated here:
+
+#+begin_src c++
+nba_sequent__TOP__3();
+nba_sequent__TOP__4();   // Includes the CCE state update
+nba_sequent__TOP__5();
+nba_comb__TOP__0();
+nba_comb__TOP__1();
+// Additional downstream work follows
+#+end_src
+
+The corresponding trigger is bit 3, mask =8=, in =__VnbaTriggered[0]=. It represents the positive edge of =testbench.dut_clock_gen.o=.
+
+The CCE's =state_n= was optimized away. Its next-state calculation has effectively been fused into the scheduled register update, while state-dependent output computations execute in their appropriate dependency positions.
+
+The generated C++ function/file boundaries are not separate hardware events. They are subdivisions of the compiled schedule. This build is single-threaded, so the dispatcher executes these calls serially.
+
+* Implications for an FSM LUT optimization
+
+Replacing the CCE next-state selection with a LUT must preserve more than the Boolean mapping.
+
+The replacement must:
+
+1. Execute under the same trigger conditions.
+2. Consume predicates representing the correct pre-update values.
+3. Preserve old-state reads needed by other scheduled computations.
+4. Expose the updated state at the correct point for downstream combinational logic.
+5. Preserve reset and invalid-state behavior.
+
+A predicate stored as a shared model field is accessible from multiple generated functions, but accessibility does not establish correctness. Its producer must have executed under the appropriate trigger, at the appropriate point in the schedule. A function-local temporary cannot be shared across those functions without changing its storage/lifetime.
+
+For the proposed optimization, the safest conceptual replacement is the next-state computation at its existing scheduled location, not a new independently scheduled FSM event. Reordering predicate computation across register commits can silently change which cycle's values it observes.

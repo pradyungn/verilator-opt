@@ -1123,6 +1123,19 @@ Summary:
    variables automatically. Variables explicitly annotated with
    :option:`/*verilator&32;split_var*/` are still split.
 
+.. option:: -fpheasant
+
+   Experimental. Skip groups of combinational logic whose inputs did not
+   change since they were last evaluated. Only applies to single-threaded
+   models; ignored with :vlopt:`--threads` above 1. A variable written both by
+   such logic and by other logic is not supported.
+
+.. option:: -fpheasant-graphstream
+
+   Experimental. With :vlopt:`-fpheasant`, emit the groups of logic in
+   creation order as dependencies allow, instead of grouped by sensitivity
+   and in the order used to form them. For comparing the two orders.
+
 .. option:: --fourstate
 
    Enables four-state logic support. Experimental, for developer use only.
@@ -1677,6 +1690,13 @@ Summary:
 
    With :vlopt:`-E`, disable generation of ``&96;line`` markers and
    blank lines, similar to :command:`gcc -P`.
+
+.. option:: --pheasant-partition-size <value>
+
+   With :vlopt:`-fpheasant`, the largest number of logic blocks in one
+   group that is skipped as a unit when its inputs are unchanged. Smaller
+   groups skip more precisely, larger groups check their inputs less
+   often. Defaults to 20.
 
 .. option:: --pins-bv <width>
 
