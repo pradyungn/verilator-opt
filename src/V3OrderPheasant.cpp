@@ -76,18 +76,50 @@ class OrderPheasantAccessVisitor final : public VNVisitorConst {
     //  AstCFunc::user1()   -> bool: Already visited
     const VNUser1InUse m_user1InUse;
 
+    // TYPES
+public:
+    struct Options final {
+        bool m_follow = true;  // Visit the functions called
+        bool m_intoCoroutines = true;  // ... including coroutines
+        std::unordered_set<const AstCFunc*>* m_calleesp = nullptr;  // Collect the called functions
+    };
+
+private:
     // STATE
     VarScopeSet& m_reads;  // The variables read
     WriteMap& m_writes;  // The variables written, and their parts written
-    bool m_skippable = true;  // Pure, and accesses only the variables in m_reads and m_writes
+    const Options& m_opts;
+    bool m_skippable = true;  // A deterministic function of the variables in m_reads only
 
     // METHODS
-    void checkPure(AstNode* nodep) {
-        // Random is impure here, as skipping it would change the random sequence
-        if (!nodep->isPure() || VN_IS(nodep, Rand) || VN_IS(nodep, RandRNG)) m_skippable = false;
+    // Kinds of node computing a deterministic result of their operands and the variables they
+    // reference. Anything else (system tasks, raw C++, runtime state, ...) may depend on, or
+    // change, what is not tracked.
+    static bool deterministic(const AstNode* nodep) {
+        return VN_IS(nodep, NodeBiop) || VN_IS(nodep, NodeUniop) || VN_IS(nodep, NodeTriop)
+               || VN_IS(nodep, NodeQuadop) || VN_IS(nodep, NodeSel) || VN_IS(nodep, NodeVarRef)
+               || VN_IS(nodep, Const) || VN_IS(nodep, StructSel) || VN_IS(nodep, ConsArray)
+               || VN_IS(nodep, ExprStmt) || VN_IS(nodep, NodeCCall)
+               || (VN_IS(nodep, NodeAssign) && !VN_IS(nodep, AssignForce)) || VN_IS(nodep, If)
+               || VN_IS(nodep, Case) || VN_IS(nodep, CaseItem) || VN_IS(nodep, Loop)
+               || VN_IS(nodep, LoopTest) || VN_IS(nodep, JumpBlock) || VN_IS(nodep, JumpGo)
+               || VN_IS(nodep, CReturn) || VN_IS(nodep, Comment) || VN_IS(nodep, StmtExpr)
+               || VN_IS(nodep, NodeProcedure) || VN_IS(nodep, CFunc) || VN_IS(nodep, Var)
+               || VN_IS(nodep, NodeDType) || VN_IS(nodep, NodeRange) || VN_IS(nodep, SenTree)
+               || VN_IS(nodep, SenItem);
+    }
+    void checkSkippable(AstNode* nodep) {
+        // Random is impure here, as skipping it would change the random sequence; time is not a
+        // function of the variables read
+        if (!deterministic(nodep) || !nodep->isPure() || VN_IS(nodep, Rand)
+            || VN_IS(nodep, RandRNG)) {
+            m_skippable = false;
+        }
     }
     void iterateFunc(AstCFunc* funcp) {
-        if (!funcp->user1SetOnce()) iterateConst(funcp);
+        if (!m_opts.m_intoCoroutines && funcp->isCoroutine()) return;
+        if (m_opts.m_calleesp) m_opts.m_calleesp->emplace(funcp);
+        if (m_opts.m_follow && !funcp->user1SetOnce()) iterateConst(funcp);
     }
     // Record a write of a constant part of a variable. Returns false if 'fromp' is not one.
     bool writePart(AstNodeExpr* fromp, AstNodeExpr* idxp, uint32_t width) {
@@ -114,13 +146,13 @@ class OrderPheasantAccessVisitor final : public VNVisitorConst {
         if (!writePart(nodep->fromp(), nodep->bitp(), 1)) visit(static_cast<AstNode*>(nodep));
     }
     void visit(AstNodeCCall* nodep) override {
-        checkPure(nodep);
+        checkSkippable(nodep);
         iterateChildrenConst(nodep);
         iterateFunc(nodep->funcp());
     }
     void visit(AstAddrOfCFunc* nodep) override { iterateFunc(nodep->funcp()); }
     void visit(AstNbaEnqueue* nodep) override {
-        checkPure(nodep);
+        checkSkippable(nodep);
         iterateChildrenConst(nodep);
         iterateFunc(nodep->funcp());
     }
@@ -130,22 +162,27 @@ class OrderPheasantAccessVisitor final : public VNVisitorConst {
         iterateChildrenConst(nodep);
     }
     void visit(AstNode* nodep) override {
-        checkPure(nodep);
+        checkSkippable(nodep);
         iterateChildrenConst(nodep);
     }
 
     // CONSTRUCTOR
-    OrderPheasantAccessVisitor(VarScopeSet& reads, WriteMap& writes)
+    OrderPheasantAccessVisitor(VarScopeSet& reads, WriteMap& writes, const Options& opts)
         : m_reads{reads}
-        , m_writes{writes} {}
+        , m_writes{writes}
+        , m_opts{opts} {}
 
 public:
     // Add the variables 'nodep' accesses to 'reads' and 'writes'. Returns whether it may be
     // skipped while the variables it reads are unchanged.
-    static bool apply(AstNode* nodep, VarScopeSet& reads, WriteMap& writes) {
-        OrderPheasantAccessVisitor visitor{reads, writes};
+    static bool apply(AstNode* nodep, VarScopeSet& reads, WriteMap& writes,
+                      const Options& opts) {
+        OrderPheasantAccessVisitor visitor{reads, writes, opts};
         visitor.iterateConst(nodep);
         return visitor.m_skippable;
+    }
+    static bool apply(AstNode* nodep, VarScopeSet& reads, WriteMap& writes) {
+        return apply(nodep, reads, writes, Options{});
     }
 };
 
@@ -157,6 +194,8 @@ struct PheasantVertex final {
     VarScopeSet m_reads;  // Variables it reads
     WriteMap m_writes;  // Variables it writes, and their parts written
     bool m_gateable;  // Its logic alone could be gated
+    LogicMTask* m_mtaskp;  // The MTask it starts in
+    uint64_t m_cost;  // Static cost of its logic
     size_t m_supernode = 0;  // Index of the supernode it ends up in
 };
 
@@ -199,12 +238,81 @@ const char* ungatedReason(const OrderLogicVertex* lvtxp, bool skippable, const V
     if (VN_IS(procp, AlwaysPre)) return "pre";
     if (VN_IS(procp, AlwaysPost)) return "post";
     if (lvtxp->hybridp()) return "hybrid";
-    if (!lvtxp->comb()) return "clocked";
     if (procp->isSuspendable() || !skippable) return "impure";
     for (const AstVarScope* const vscp : reads) {
         if (isExternallyWritten(vscp, ctx)) return "external input";
     }
     return nullptr;
+}
+
+// Skipping a clocked body leaves its targets unchanged under every V3Delayed scheme: its
+// AlwaysPre/AlwaysPost logic then commits nothing new. That is only correct if the targets still
+// hold what the body last committed, so ungate a body unless it is the sole writer of what it
+// writes (other than that logic), and of what the AlwaysPost logic reading those commits.
+// Multiple drivers of clocked logic are common (e.g. memories), so this ungates, not errors.
+void ungateSharedClocked(std::vector<PheasantVertex>& vertices,
+                         std::unordered_map<const LogicMTask*, PheasantGroup>& groups,
+                         std::map<std::string, uint64_t>& ungatedCost,
+                         const V3Order::PheasantCtx& ctx) {
+    std::unordered_map<const AstVarScope*, std::vector<size_t>> writers;  // Var -> vertices
+    std::unordered_map<const AstVarScope*, std::vector<size_t>> postReaders;  // Var -> vertices
+    const auto isPrePost = [&](size_t i) {
+        const AstNodeProcedure* const procp = vertices[i].m_logicp->nodep();
+        return VN_IS(procp, AlwaysPre) || VN_IS(procp, AlwaysPost);
+    };
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        for (const auto& vscpParts : vertices[i].m_writes) writers[vscpParts.first].push_back(i);
+        if (!VN_IS(vertices[i].m_logicp->nodep(), AlwaysPost)) continue;
+        for (const AstVarScope* const vscp : vertices[i].m_reads) postReaders[vscp].push_back(i);
+    }
+    for (size_t b = 0; b < vertices.size(); ++b) {
+        PheasantVertex& body = vertices[b];
+        if (!body.m_gateable || body.m_logicp->comb()) continue;
+        // Whether only 'body' and AlwaysPre/AlwaysPost logic write 'vscp'
+        const auto onlyBodyWrites = [&](const AstVarScope* vscp) {
+            const auto it = writers.find(vscp);
+            return it == writers.end()
+                   || std::all_of(it->second.begin(), it->second.end(),
+                                  [&](size_t w) { return w == b || isPrePost(w); });
+        };
+        // Whether AlwaysPost 'p' commits only what 'body' and AlwaysPre/AlwaysPost logic wrote
+        const auto commitsOnlyBody = [&](size_t p) {
+            const PheasantVertex& post = vertices[p];
+            return std::all_of(post.m_reads.begin(), post.m_reads.end(),
+                               [&](const AstVarScope* vscp) {
+                                   return post.m_writes.count(const_cast<AstVarScope*>(vscp))
+                                          || onlyBodyWrites(vscp);
+                               });
+        };
+        bool sole = true;
+        for (const auto& vscpParts : body.m_writes) {
+            const AstVarScope* const targetp = vscpParts.first;
+            if (targetp->varp()->isFuncLocal()) continue;
+            if (isExternallyWritten(targetp, ctx) || !onlyBodyWrites(targetp)) {
+                sole = false;
+                break;
+            }
+            const auto rit = postReaders.find(targetp);
+            if (rit == postReaders.end()) continue;
+            for (const size_t p : rit->second) {
+                // The commit and every other writer of what it updates depend only on 'body'
+                for (const auto& committed : vertices[p].m_writes) {
+                    const auto wit = writers.find(committed.first);
+                    sole = sole && !isExternallyWritten(committed.first, ctx)
+                           && std::all_of(wit->second.begin(), wit->second.end(), [&](size_t w) {
+                                  return w == b
+                                         || (VN_IS(vertices[w].m_logicp->nodep(), AlwaysPost)
+                                             && commitsOnlyBody(w));
+                              });
+                }
+            }
+            if (!sole) break;
+        }
+        if (sole) continue;
+        body.m_gateable = false;
+        groups.at(body.m_mtaskp).m_gated = false;
+        ungatedCost["clocked, shared target"] += body.m_cost;
+    }
 }
 
 // Sort and merge overlapping intervals
@@ -235,7 +343,7 @@ void checkSoleWriters(const std::vector<PheasantVertex>& vertices,
     // Variables written by gateable logic -> the parts written by each writer
     std::unordered_map<const AstVarScope*, std::vector<Part>> varParts;
     for (const PheasantVertex& vtx : vertices) {
-        if (!vtx.m_gateable) continue;
+        if (!vtx.m_gateable || !vtx.m_logicp->comb()) continue;
         for (const auto& vscpParts : vtx.m_writes) {
             // Function locals are temporaries of each call, not state shared between writers
             if (!vscpParts.first->varp()->isFuncLocal()) varParts[vscpParts.first];
@@ -250,7 +358,8 @@ void checkSoleWriters(const std::vector<PheasantVertex>& vertices,
         for (const auto& vscpParts : vtx.m_writes) {
             const auto it = varParts.find(vscpParts.first);
             if (it == varParts.end()) continue;
-            addParts(it->second, vscpParts.second, vtx.m_gateable ? &vtx : nullptr);
+            const bool gateableComb = vtx.m_gateable && vtx.m_logicp->comb();
+            addParts(it->second, vscpParts.second, gateableComb ? &vtx : nullptr);
         }
     }
     for (auto& vscpParts : varParts) {
@@ -513,6 +622,17 @@ size_t addFlagsAndOutputs(std::vector<PheasantSupernode>& supernodes,
         if (flag < 0) continue;
         for (const AstVarScope* const vscp : vtx.m_reads) readerFlags[vscp].emplace(flag);
     }
+    // Variables a gated supernode reads as state kept from its previous run: read by clocked
+    // logic, or by logic that also writes them. A change to these must wake the supernode itself.
+    std::vector<VarScopeSet> carried(supernodes.size());
+    for (const PheasantVertex& vtx : vertices) {
+        if (supernodes[vtx.m_supernode].m_flag < 0) continue;
+        for (const AstVarScope* const vscp : vtx.m_reads) {
+            if (!vtx.m_logicp->comb() || vtx.m_writes.count(const_cast<AstVarScope*>(vscp))) {
+                carried[vtx.m_supernode].emplace(vscp);
+            }
+        }
+    }
     // Supernode -> its outputs -> flags of their consumers
     std::vector<std::map<AstVarScope*, std::set<int>>> snOutputs(supernodes.size());
     for (const PheasantVertex& vtx : vertices) {
@@ -521,8 +641,9 @@ size_t addFlagsAndOutputs(std::vector<PheasantSupernode>& supernodes,
             const auto it = readerFlags.find(vscpParts.first);
             if (it == readerFlags.end()) continue;
             std::set<int>& consumers = snOutputs[vtx.m_supernode][vscpParts.first];
+            const bool selfToo = carried[vtx.m_supernode].count(vscpParts.first);
             for (const int consumer : it->second) {
-                if (consumer != flag) consumers.emplace(consumer);
+                if (consumer != flag || selfToo) consumers.emplace(consumer);
             }
         }
     }
@@ -698,6 +819,13 @@ void addStats(const std::vector<PheasantSupernode>& supernodes,
     V3Stats::addStat("Pheasant, supernodes, ungated", supernodes.size() - nGated);
     V3Stats::addStat("Pheasant, cost, total", cost);
     V3Stats::addStat("Pheasant, cost, gated", gatedCost);
+    uint64_t gatedClockedCost = 0;
+    for (const PheasantVertex& vtx : vertices) {
+        if (supernodes[vtx.m_supernode].m_gated && !vtx.m_logicp->comb()) {
+            gatedClockedCost += vtx.m_cost;
+        }
+    }
+    V3Stats::addStat("Pheasant, cost, gated, clocked", gatedClockedCost);
     for (const auto& reasonCost : ungatedCost) {
         V3Stats::addStat("Pheasant, cost, ungated, " + reasonCost.first, reasonCost.second);
     }
@@ -715,17 +843,70 @@ void addStats(const std::vector<PheasantSupernode>& supernodes,
 V3Order::PheasantCtx
 V3Order::pheasantCtx(const std::vector<const V3Sched::ProcessList*>& regionLogic,
                      const std::vector<const V3Sched::ProcessList*>& otherLogic) {
+    // Everything outside the region writes 'externally': the logic of the other regions, held in
+    // 'otherLogic', and all functions in the netlist, except those that only the region's logic
+    // or code running before or after the evaluation loop call. The region's processes are not
+    // linked into the netlist, so are not visited by scanning it.
+    AstNetlist* const netlistp = v3Global.rootp();
+    using Opts = OrderPheasantAccessVisitor::Options;
     PheasantCtx ctx;
     VarScopeSet reads;
-    // The writes of each process outside the region
+    WriteMap unused;
+    // Functions called by the region's logic, or by code running before or after the evaluation
+    // loop, while initial state is set up (all clean flags start dirty) or after it ends.
+    // Coroutines resume during evaluation, so are not followed.
+    std::unordered_set<const AstCFunc*> internal;
+    const Opts collectInternal{true, false, &internal};
+    for (const V3Sched::ProcessList* const procListp : regionLogic) {
+        for (const V3Sched::Process& process : *procListp) {
+            OrderPheasantAccessVisitor::apply(process.m_procp, reads, unused, collectInternal);
+        }
+    }
+    std::unordered_set<const AstCFunc*> outsideLoop;
+    for (const VEval eval : {VEval::STATIC, VEval::INITIAL, VEval::STL, VEval::FINAL}) {
+        if (AstCFunc* const funcp = netlistp->evalFuncp(eval)) {
+            outsideLoop.emplace(funcp);
+            OrderPheasantAccessVisitor::apply(funcp, reads, unused, collectInternal);
+        }
+    }
+    internal.insert(outsideLoop.begin(), outsideLoop.end());
+    // The writes of each process outside the region, also collecting the functions they call
+    std::unordered_set<const AstCFunc*> calledOutside;
     std::vector<std::pair<const AstNode*, WriteMap>> externalWrites;
     for (const V3Sched::ProcessList* const procListp : otherLogic) {
         for (const V3Sched::Process& process : *procListp) {
             WriteMap writes;
-            OrderPheasantAccessVisitor::apply(process.m_procp, reads, writes);
-            for (const auto& vscpParts : writes) ctx.m_externalWrites.emplace(vscpParts.first);
+            OrderPheasantAccessVisitor::apply(process.m_procp, reads, writes,
+                                              {true, true, &calledOutside});
             externalWrites.emplace_back(process.m_procp, std::move(writes));
         }
+    }
+    // Functions called from any other function are outside too, until no more are found
+    std::vector<AstCFunc*> funcps;
+    netlistp->foreach([&](AstCFunc* funcp) { funcps.push_back(funcp); });
+    while (true) {
+        std::unordered_set<const AstCFunc*> called;
+        for (AstCFunc* const funcp : funcps) {
+            if (!internal.count(funcp)) {
+                OrderPheasantAccessVisitor::apply(funcp, reads, unused, {false, true, &called});
+            }
+        }
+        called.insert(calledOutside.begin(), calledOutside.end());
+        bool changed = false;
+        for (const AstCFunc* const funcp : called) {
+            if (!outsideLoop.count(funcp) && internal.erase(funcp)) changed = true;
+        }
+        if (!changed) break;
+    }
+    // The writes of the functions outside, without following calls, as each is scanned
+    for (AstCFunc* const funcp : funcps) {
+        if (internal.count(funcp)) continue;
+        WriteMap writes;
+        OrderPheasantAccessVisitor::apply(funcp, reads, writes, {false, true, nullptr});
+        externalWrites.emplace_back(funcp, std::move(writes));
+    }
+    for (const auto& procWrites : externalWrites) {
+        for (const auto& vscpParts : procWrites.second) ctx.m_externalWrites.emplace(vscpParts.first);
     }
     // Externally written variable -> the processes in the region writing it
     std::unordered_map<const AstVarScope*, std::vector<const AstNode*>> regionWriters;
@@ -742,15 +923,18 @@ V3Order::pheasantCtx(const std::vector<const V3Sched::ProcessList*>& regionLogic
     }
     size_t nCopies = 0;
     for (const auto& procWrites : externalWrites) {
-        // A copy writes what the original does, so look for it among the writers of any one of
-        // its variables
+        // A copy of region logic made by replication writes what the original does, so look for
+        // the original among the writers of any one of its variables
         bool isCopy = false;
-        for (const auto& vscpParts : procWrites.second) {
-            const auto it = regionWriters.find(vscpParts.first);
-            if (it == regionWriters.end()) continue;
-            isCopy = std::any_of(it->second.begin(), it->second.end(),
-                                 [&](const AstNode* procp) { return procp->sameTree(procWrites.first); });
-            break;
+        if (!VN_IS(procWrites.first, CFunc)) {
+            for (const auto& vscpParts : procWrites.second) {
+                const auto it = regionWriters.find(vscpParts.first);
+                if (it == regionWriters.end()) continue;
+                isCopy = std::any_of(
+                    it->second.begin(), it->second.end(),
+                    [&](const AstNode* procp) { return procp->sameTree(procWrites.first); });
+                break;
+            }
         }
         if (isCopy) {
             ++nCopies;
@@ -763,6 +947,8 @@ V3Order::pheasantCtx(const std::vector<const V3Sched::ProcessList*>& regionLogic
     }
     V3Stats::addStat("Pheasant, externally written variables", ctx.m_externalWrites.size());
     V3Stats::addStat("Pheasant, external processes copying region logic", nCopies);
+    V3Stats::addStat("Pheasant, functions called only by the region or outside the loop",
+                     internal.size());
     return ctx;
 }
 
@@ -789,11 +975,12 @@ AstNodeStmt* V3Order::createSerialPheasant(OrderMoveGraph& moveGraph, const std:
             group.m_domainp = domainp;
             const OrderLogicVertex* const logicp = mVtx.logicp();
             if (!logicp) continue;
-            PheasantVertex pVtx{logicp, {}, {}, true};
+            PheasantVertex pVtx{logicp, {}, {}, true, mtaskp,
+                                V3InstrCount::count(logicp->nodep(), false)};
             const bool skippable
                 = OrderPheasantAccessVisitor::apply(logicp->nodep(), pVtx.m_reads, pVtx.m_writes);
             if (const char* const whyNotp = ungatedReason(logicp, skippable, pVtx.m_reads, ctx)) {
-                ungatedCost[whyNotp] += V3InstrCount::count(logicp->nodep(), false);
+                ungatedCost[whyNotp] += pVtx.m_cost;
                 group.m_gated = false;
                 pVtx.m_gateable = false;
             }
@@ -801,6 +988,7 @@ AstNodeStmt* V3Order::createSerialPheasant(OrderMoveGraph& moveGraph, const std:
             vertices.push_back(std::move(pVtx));
         }
     }
+    ungateSharedClocked(vertices, groups, ungatedCost, ctx);
     checkSoleWriters(vertices, ctx);
 
     const std::vector<LogicMTask*> partitionOrder = PheasantGrouper::apply(*graphp, groups);
