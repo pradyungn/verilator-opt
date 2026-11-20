@@ -323,6 +323,22 @@ cluster can have better performance than spreading across multiple L3
 clusters using physical cores only. Experimentation is recommended to find
 the best settings for underlying hardware and model characteristics.
 
+.. _hgp thread mapping:
+
+HGP Thread Mapping
+------------------
+
+For internal use only. An external tool may choose which thread runs each
+mtask. Verilate once with :vlopt:`VERILATOR_HGP_DUMP` and
+:vlopt:`VERILATOR_HGP_DATA`, compute a new map, then Verilate again with the
+same design and options and :vlopt:`VERILATOR_HGP_MAP`:
+
+.. code-block:: bash
+
+   VERILATOR_HGP_DUMP=graph.txt VERILATOR_HGP_DATA=1 verilator --threads 4 ...
+   nodist/hgp_frontier_map graph.txt out --tool path/to/MtKaHyPar
+   VERILATOR_HGP_MAP=out/hgp.map verilator --threads 4 ...
+
 Multithreaded Verilog and Library Support
 -----------------------------------------
 

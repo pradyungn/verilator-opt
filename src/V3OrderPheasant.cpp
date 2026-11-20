@@ -61,7 +61,7 @@ using Parts = V3Order::PheasantCtx::Parts;
 using WriteMap = std::unordered_map<AstVarScope*, Parts>;  // Variable -> parts written
 constexpr uint32_t WHOLE = std::numeric_limits<uint32_t>::max();  // Last part of a whole variable
 
-// shortcut: fixed limit; tune once runtime skip rates are measured
+// Fixed limit, not yet tuned against measured runtime skip rates
 constexpr int MAX_COMPARE_WIDTH = 256;  // Wider outputs notify their readers on every write
 
 //######################################################################
@@ -467,8 +467,8 @@ class PheasantGrouper final {
             for (size_t i = j; i-- > 0;) {
                 cost += run[i]->cost();
                 if (cost > m_maxCost && i + 1 < j) break;  // Over-size MTask is a segment alone
-                // shortcut: bounds the MTasks without cost per segment, so the window stays
-                // linear; raise if segments end up cut early by long runs of them
+                // Bound zero-cost MTasks per segment so the window stays linear; long runs of
+                // them can end a segment early
                 if (j - i > 4 * m_maxCost) break;
                 for (const size_t k : nbrs[i]) {
                     if (k < i) {

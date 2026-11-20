@@ -28,8 +28,12 @@
 #include "V3Os.h"
 #include "V3Stats.h"
 
+#include <fstream>
+#include <iomanip>
 #include <map>
 #include <memory>
+#include <set>
+#include <sstream>
 #include <unordered_map>
 #include <vector>
 
@@ -911,6 +915,340 @@ void finalizeCosts(V3Graph* execMTaskGraphp) {
     }
 }
 
+static void hgpWriteFile(const string& path, const string& text) {
+    V3File::addTgtDepend(path);
+    std::ofstream output{path, std::ios::binary};
+    output << text;
+    output.close();
+    if (!output) v3fatal("HGP: Failed writing '" << path << "'.");
+}
+
+// Reader/writer task sets of each AST-visible model variable, for offline HGP mapping.
+// Any access marks the whole variable; there is no index or alias analysis.
+class HgpDataVisitor final : VNVisitorConst {
+    using Storage = std::pair<const AstScope*, const AstVar*>;
+    using Invocation = std::pair<const AstCFunc*, const AstScope*>;
+    struct Row final {
+        std::set<uint32_t> readers;
+        std::set<uint32_t> writers;
+    };
+
+    std::map<string, const AstScope*> m_absoluteScopes;
+    std::map<std::pair<const AstScope*, string>, const AstScope*> m_childScopes;
+    std::unordered_map<const AstVar*, const AstNodeModule*> m_varOwners;
+    std::unordered_map<const AstCFunc*, const AstNodeModule*> m_funcOwners;
+    std::unordered_set<const AstVar*> m_locals;
+    std::set<Invocation> m_seen;  // Reset for each task; combined code has multiple receivers
+    std::map<Storage, Row> m_rows;
+    std::map<string, Storage> m_names;  // Only names determine output order
+    const AstScope* m_receiverp = nullptr;
+    uint32_t m_taskId = 0;
+    uint64_t m_omittedRefs = 0;
+    uint64_t m_omittedCalls = 0;
+
+    const AstScope* resolve(const VSelfPointerText& self, AstNode* nodep) const {
+        const string& text = self.asString();
+        if (text == "this" && m_receiverp) return m_receiverp;
+        if (VString::startsWith(text, "this->") && m_receiverp) {
+            const auto it = m_childScopes.find({m_receiverp, text.substr(6)});
+            if (it != m_childScopes.end()) return it->second;
+        }
+        const auto it = m_absoluteScopes.find(text);
+        if (it != m_absoluteScopes.end()) return it->second;
+        return nullptr;  // Unresolved cost-model access is omitted, not a simulation error.
+    }
+
+    void trace(AstCFunc* funcp, const AstScope* receiverp) {
+        const auto owner = m_funcOwners.find(funcp);
+        if (owner == m_funcOwners.end() || owner->second != receiverp->modp()
+            || VN_IS(receiverp->modp(), Class) || funcp->dpiImportPrototype()
+            || funcp->dpiImportWrapper() || funcp->dpiExportDispatcher() || funcp->dpiExportImpl()
+            || funcp->isVirtual() || funcp->isConstructor() || funcp->isDestructor()
+            || funcp->isCoroutine()) {
+            ++m_omittedCalls;
+            return;
+        }
+        if (!m_seen.emplace(funcp, receiverp).second) return;
+        for (const AstVar* const argp : funcp->argspList()) {
+            if (argp->direction().isWritable() || argp->direction().isConstRef()) {
+                ++m_omittedCalls;
+                return;
+            }
+        }
+        VL_RESTORER(m_receiverp);
+        m_receiverp = receiverp;
+        iterateAndNextConstNull(funcp->stmtsp());
+    }
+
+    void visit(AstNodeVarRef* nodep) override {
+        const AstVar* const varp = nodep->varp();
+        if (varp->isFuncLocal() || varp->isFuncReturn() || m_locals.count(varp)) return;
+        const auto owner = m_varOwners.find(varp);
+        if (owner == m_varOwners.end()) {
+            ++m_omittedRefs;
+            return;
+        }
+        if (owner->second->isConstPool()) return;  // Immutable, so never shared state
+        const AstScope* const scopep = resolve(nodep->selfPointer(), nodep);
+        if (!scopep || scopep->modp() != owner->second || VN_IS(scopep->modp(), Class)) {
+            ++m_omittedRefs;
+            return;
+        }
+        const Storage storage{scopep, varp};
+        const auto it = m_rows.emplace(storage, Row{});
+        Row& row = it.first->second;
+        if (it.second) {
+            const string name = scopep->name() + '.' + varp->name();
+            UASSERT_OBJ(m_names.emplace(name, storage).second, nodep,
+                        "Ambiguous HGP storage name '" << name << "'");
+        }
+        if (nodep->access().isReadOrRW()) row.readers.emplace(m_taskId);
+        if (nodep->access().isWriteOrRW()) row.writers.emplace(m_taskId);
+    }
+
+    void visit(AstCCall* nodep) override {
+        iterateChildrenConst(nodep);  // Arguments use the caller's receiver
+        const AstScope* const receiverp = resolve(nodep->selfPointer(), nodep);
+        if (!receiverp || nodep->superReference() || nodep->mayEnqueueGlobalNBA()) {
+            ++m_omittedCalls;
+            return;
+        }
+        trace(nodep->funcp(), receiverp);
+    }
+
+    void visit(AstVar*) override {}  // Declarations are not accesses
+
+    // Cost-only footprint: collect visible operands, not an exhaustive memory/effect proof.
+    void visit(AstNode* nodep) override { iterateChildrenConst(nodep); }
+
+    explicit HgpDataVisitor(AstNetlist* netlistp) {
+        netlistp->foreach([&](AstScope* scopep) {
+            const VSelfPointerText absolute{VSelfPointerText::VlSyms{}, scopep->nameDotless()};
+            UASSERT_OBJ(m_absoluteScopes.emplace(absolute.asString(), scopep).second, scopep,
+                        "Ambiguous HGP absolute scope receiver");
+            if (scopep->aboveScopep()) {
+                const string name = scopep->name();
+                const size_t pos = name.rfind('.');
+                const string field = pos == string::npos ? name : name.substr(pos + 1);
+                UASSERT_OBJ(
+                    m_childScopes.emplace(std::make_pair(scopep->aboveScopep(), field), scopep)
+                        .second,
+                    scopep, "Ambiguous HGP child scope receiver");
+            }
+        });
+        for (AstNodeModule* const modp : netlistp->modulespList()) {
+            modp->foreach([&](AstVar* varp) { m_varOwners.emplace(varp, modp); });
+            modp->foreach([&](AstCFunc* funcp) {
+                m_funcOwners.emplace(funcp, modp);
+                funcp->foreach([&](AstVar* varp) { m_locals.emplace(varp); });
+            });
+        }
+    }
+
+    void gather(AstCFunc* funcp, uint32_t id) {
+        const AstScope* const scopep = funcp->scopep();
+        UASSERT_OBJ(scopep && funcp->dontCombine(), funcp, "HGP task root lacks a receiver");
+        m_seen.clear();
+        m_taskId = id;
+        trace(funcp, scopep);
+    }
+
+    static void writeIds(std::ostream& output, const std::set<uint32_t>& ids) {
+        if (ids.empty()) output << '-';
+        const char* separator = "";
+        for (const uint32_t id : ids) {
+            output << separator << id;
+            separator = ",";
+        }
+    }
+
+public:
+    static void selfTest() {
+        FileLine* const flp = v3Global.rootp()->fileline();
+        AstNetlist* const netlistp = new AstNetlist{};
+        AstBasicDType* const bitp = new AstBasicDType{flp, VFlagBitPacked{}, 1};
+        AstBasicDType* const ninep = new AstBasicDType{flp, VFlagBitPacked{}, 9};
+        AstModule* const topp = new AstModule{flp, "top", ""};
+        AstModule* const modp = new AstModule{flp, "child", ""};
+        AstModule* const leafp = new AstModule{flp, "leaf", ""};
+        netlistp->addModulesp(topp);
+        netlistp->addModulesp(modp);
+        netlistp->addModulesp(leafp);
+        AstScope* const topScopep = new AstScope{flp, topp, "TOP", nullptr, nullptr};
+        AstScope* const ap = new AstScope{flp, modp, "TOP.a", topScopep, nullptr};
+        AstScope* const bp = new AstScope{flp, modp, "TOP.b", topScopep, nullptr};
+        AstScope* const acp = new AstScope{flp, leafp, "TOP.a.c", ap, nullptr};
+        AstScope* const bcp = new AstScope{flp, leafp, "TOP.b.c", bp, nullptr};
+        topp->addStmtsp(topScopep);
+        modp->addStmtsp(ap);
+        modp->addStmtsp(bp);
+        leafp->addStmtsp(acp);
+        leafp->addStmtsp(bcp);
+        AstVar* const qp = new AstVar{flp, VVarType::MODULETEMP, "q", ninep};
+        AstVar* const gp = new AstVar{flp, VVarType::MODULETEMP, "g", bitp};
+        AstVar* const localp = new AstVar{flp, VVarType::BLOCKTEMP, "tmp", bitp};
+        localp->funcLocal(true);
+        modp->addStmtsp(qp);
+        leafp->addStmtsp(gp);
+        const auto ref = [&](AstVar* varp, VAccess access) {
+            AstVarRef* const refp = new AstVarRef{flp, varp, access};
+            refp->selfPointer(VSelfPointerText{VSelfPointerText::This{}});
+            return refp;
+        };
+        AstCFunc* const leafFuncp = new AstCFunc{flp, "leaf", acp};
+        leafFuncp->addStmtsp(ref(gp, VAccess::WRITE)->makeStmt());
+        leafp->addStmtsp(leafFuncp);
+        AstCFunc* const sharedp = new AstCFunc{flp, "combined", ap};
+        sharedp->addVarsp(localp);
+        sharedp->addStmtsp(ref(qp, VAccess::READWRITE)->makeStmt());
+        sharedp->addStmtsp((new AstVarRef{flp, localp, VAccess::READWRITE})->makeStmt());
+        AstCCall* const childCallp = new AstCCall{flp, leafFuncp, ref(qp, VAccess::READ)};
+        childCallp->selfPointer(VSelfPointerText{VSelfPointerText::This{}, "c"});
+        sharedp->addStmtsp(childCallp->makeStmt());
+        modp->addStmtsp(sharedp);
+        AstCFunc* const rootp = new AstCFunc{flp, "root", topScopep};
+        rootp->dontCombine(true);
+        topp->addStmtsp(rootp);
+        for (const AstScope* const scopep : {ap, bp}) {
+            AstCCall* const callp = new AstCCall{flp, sharedp};
+            callp->selfPointer(
+                VSelfPointerText{VSelfPointerText::VlSyms{}, scopep->nameDotless()});
+            rootp->addStmtsp(callp->makeStmt());
+        }
+        AstCCall* const absoluteChildp = new AstCCall{flp, leafFuncp};
+        absoluteChildp->selfPointer(
+            VSelfPointerText{VSelfPointerText::VlSyms{}, acp->nameDotless()});
+        rootp->addStmtsp(absoluteChildp->makeStmt());
+        {
+            HgpDataVisitor visitor{netlistp};
+            visitor.gather(rootp, 7);
+            visitor.gather(rootp, 2);
+            UASSERT_SELFTEST(visitor.m_rows.size(), 4);
+            UASSERT_SELFTEST(visitor.m_names.size(), 4);
+            for (const AstScope* const scopep : {ap, bp}) {
+                const Row& row = visitor.m_rows.at({scopep, qp});
+                UASSERT_SELFTEST(row.readers == std::set<uint32_t>({2, 7}), true);
+                UASSERT_SELFTEST(row.writers == row.readers, true);
+            }
+            for (const AstScope* const scopep : {acp, bcp}) {
+                const Row& row = visitor.m_rows.at({scopep, gp});
+                UASSERT_SELFTEST(row.readers.empty(), true);
+                UASSERT_SELFTEST(row.writers == std::set<uint32_t>({2, 7}), true);
+            }
+            std::ostringstream ids;
+            writeIds(ids, {});
+            ids << ' ';
+            writeIds(ids, {7, 2});
+            UASSERT_SELFTEST(ids.str(), "- 2,7");
+        }
+        VL_DO_DANGLING(netlistp->deleteTree(), netlistp);
+    }
+
+    static void apply(AstNetlist* netlistp, V3Graph* graphp, const string& graphBytes,
+                      const string& dumpPath) {
+        HgpDataVisitor visitor{netlistp};
+        for (const V3GraphVertex& vtx : graphp->vertices()) {
+            const ExecMTask* const taskp = vtx.as<ExecMTask>();
+            visitor.gather(taskp->funcp(), taskp->id());
+        }
+        V3Stats::addStat("HGP, data variables", visitor.m_rows.size());
+        V3Stats::addStat("HGP, data omitted references", visitor.m_omittedRefs);
+        V3Stats::addStat("HGP, data omitted calls", visitor.m_omittedCalls);
+        std::ostringstream output;
+        output << graphBytes << "VERILATOR_HGP_DATA 3 " << visitor.m_rows.size() << '\n';
+        for (const auto& entry : visitor.m_names) {
+            const Row& row = visitor.m_rows.at(entry.second);
+            // Unit weight and no-array marker keep the established v3 row format.
+            output << "v 1 0 " << std::quoted(entry.first) << ' ';
+            writeIds(output, row.readers);
+            output << ' ';
+            writeIds(output, row.writers);
+            output << '\n';
+        }
+        output << "END_DATA\n";
+        hgpWriteFile(dumpPath + ".data", output.str());
+    }
+};
+
+// Export the original graph and validate the entire replay before changing any placement.
+// The map is fully read before any dump output is opened, so the paths may alias.
+static string hgpExportReplay(V3Graph* graphp, const string& dumpPath, const string& mapPath) {
+    std::vector<ExecMTask*> tasks;
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    for (V3GraphVertex& vtx : graphp->vertices()) {
+        ExecMTask* const taskp = vtx.as<ExecMTask>();
+        if (taskp->threads() != 1) v3fatal("HGP: Only single-worker tasks are supported.");
+        tasks.emplace_back(taskp);
+        for (const V3GraphEdge& edge : taskp->outEdges()) {
+            edges.emplace_back(taskp->id(), edge.top()->as<ExecMTask>()->id());
+        }
+    }
+    std::sort(tasks.begin(), tasks.end(),
+              [](const ExecMTask* ap, const ExecMTask* bp) { return ap->id() < bp->id(); });
+    std::sort(edges.begin(), edges.end());
+
+    std::ostringstream graph;
+    graph << "VERILATOR_HGP_GRAPH 1 " << v3Global.opt.threads() << ' ' << tasks.size() << ' '
+          << edges.size() << '\n';
+    for (const ExecMTask* const taskp : tasks) {
+        graph << "v " << taskp->id() << ' ' << taskp->cost() << ' ' << taskp->fixedThread() << ' '
+              << taskp->threads() << ' ' << taskp->hashName() << '\n';
+    }
+    for (const auto& edge : edges) graph << "e " << edge.first << ' ' << edge.second << '\n';
+    graph << "END_GRAPH\n";
+    const string graphBytes = graph.str();
+
+    std::vector<int> assignments;
+    if (!mapPath.empty()) {
+        V3File::addSrcDepend(mapPath);
+        std::ifstream input{mapPath, std::ios::binary};
+        if (!input) v3fatal("HGP: Cannot read map file '" << mapPath << "'.");
+        string prefix(graphBytes.size(), '\0');
+        if (!input.read(&prefix[0], prefix.size()) || prefix != graphBytes) {
+            v3fatal("HGP: Map graph prefix does not match the current graph in '" << mapPath
+                                                                                  << "'.");
+        }
+        assignments.reserve(tasks.size());
+        for (const ExecMTask* const taskp : tasks) {
+            string marker;
+            uint32_t id = 0;
+            int thread = -1;
+            if (!(input >> marker >> id >> thread) || marker != "m" || id != taskp->id()) {
+                v3fatal("HGP: Expected one sorted 'm " << taskp->id() << " <thread>' assignment.");
+            }
+            if (thread < 0 || thread >= v3Global.opt.threads()) {
+                v3fatal("HGP: Map thread out of range for task '" << id << "'.");
+            }
+            if (taskp->fixedThread() >= 0 && thread != taskp->fixedThread()) {
+                v3fatal("HGP: Map violates original fixed thread for task '" << id << "'.");
+            }
+            assignments.emplace_back(thread);
+        }
+        string end;
+        if (!(input >> end) || end != "END_MAP") v3fatal("HGP: Expected END_MAP.");
+    }
+    if (!dumpPath.empty()) hgpWriteFile(dumpPath, graphBytes);
+    for (size_t i = 0; i < assignments.size(); ++i) tasks[i]->fixedThread(assignments[i]);
+    V3Stats::addStat("HGP, exported tasks", dumpPath.empty() ? 0 : tasks.size());
+    V3Stats::addStat("HGP, replayed tasks", assignments.size());
+    return graphBytes;
+}
+
+static void hgpDumpAssignments(V3Graph* graphp, const string& graphBytes, const string& dumpPath) {
+    std::ostringstream output;
+    output << graphBytes;
+    std::map<uint32_t, const ExecMTask*> tasks;
+    for (const V3GraphVertex& vtx : graphp->vertices()) {
+        const ExecMTask* const taskp = vtx.as<ExecMTask>();
+        tasks.emplace(taskp->id(), taskp);
+    }
+    for (const auto& task : tasks) {
+        output << "m " << task.first << ' ' << ThreadSchedule::threadId(task.second) << '\n';
+    }
+    output << "END_MAP\n";
+    hgpWriteFile(dumpPath + ".map", output.str());
+}
+
 void addMTaskToFunction(const ThreadSchedule& schedule, const uint32_t threadId, AstCFunc* funcp,
                         const ExecMTask* mtaskp, const string& tag,
                         std::map<uint32_t, uint32_t>& waited) {
@@ -1241,6 +1579,18 @@ void implement(AstNetlist* netlistp) {
     std::vector<AstExecGraph*> execGraphps;
     netlistp->topModulep()->foreach([&](AstExecGraph* egp) { execGraphps.emplace_back(egp); });
 
+    const string hgpDump = V3Os::getenvStr("VERILATOR_HGP_DUMP", "");
+    const string hgpMap = V3Os::getenvStr("VERILATOR_HGP_MAP", "");
+    const bool hgpData = V3Os::getenvStr("VERILATOR_HGP_DATA", "") == "1";
+    if (hgpData && hgpDump.empty()) {
+        v3fatal("HGP data: VERILATOR_HGP_DATA requires VERILATOR_HGP_DUMP.");
+    }
+    const bool hgpEnabled = !hgpDump.empty() || !hgpMap.empty();
+    // The file protocol has no graph identity, so it can describe only one execution graph.
+    if (hgpEnabled && execGraphps.size() != 1) {
+        v3fatal("HGP: Expected exactly one execution graph, found " << execGraphps.size() << '.');
+    }
+
     // Process each
     for (AstExecGraph* const execGraphp : execGraphps) {
         // Some MTasks may have become empty after scheduling due to
@@ -1250,6 +1600,7 @@ void implement(AstNetlist* netlistp) {
         // In some very small test cases, we might end up with a completely
         // empty ExecGraph, if so just delete it.
         if (execGraphp->depGraphp()->empty()) {
+            if (hgpEnabled) v3fatal("HGP: Execution graph is empty.");
             VL_DO_DANGLING(execGraphp->unlinkFrBack()->deleteTree(), execGraphp);
             return;
         }
@@ -1261,6 +1612,11 @@ void implement(AstNetlist* netlistp) {
         // ExecMTask.
         fillinCosts(execGraphp->depGraphp());
         finalizeCosts(execGraphp->depGraphp());
+        const string hgpGraphBytes
+            = hgpEnabled ? hgpExportReplay(execGraphp->depGraphp(), hgpDump, hgpMap) : "";
+        if (hgpData) {
+            HgpDataVisitor::apply(netlistp, execGraphp->depGraphp(), hgpGraphBytes, hgpDump);
+        }
 
         if (dumpGraphLevel() >= 4) execGraphp->depGraphp()->dumpDotFilePrefixedAlways("pack");
 
@@ -1270,6 +1626,7 @@ void implement(AstNetlist* netlistp) {
         // Schedule the mtasks: statically associate each mtask with a thread,
         // and determine the order in which each thread will run its mtasks.
         const std::vector<ThreadSchedule> packed = PackThreads::apply(*execGraphp->depGraphp());
+        if (!hgpDump.empty()) hgpDumpAssignments(execGraphp->depGraphp(), hgpGraphBytes, hgpDump);
         V3Stats::addStatSum("Optimizations, Thread schedule count",
                             static_cast<double>(packed.size()));
 
@@ -1317,6 +1674,7 @@ void selfTest() {
     }
 
     PackThreads::selfTest();
+    HgpDataVisitor::selfTest();
 }
 
 }  // namespace V3ExecGraph

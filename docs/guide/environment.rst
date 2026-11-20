@@ -93,6 +93,21 @@ associated programs.
    "ddd". If not specified, it will use "gdb" if available, otherwise
    "lldb" if available.
 
+.. option:: VERILATOR_HGP_DATA
+
+   For internal use only. If ``1``, also write the mtasks accessing each
+   variable to ``<dump>.data``. See :ref:`HGP Thread Mapping`.
+
+.. option:: VERILATOR_HGP_DUMP
+
+   For internal use only. If set, write the mtask graph to this file and
+   its thread assignment to ``<dump>.map``. See :ref:`HGP Thread Mapping`.
+
+.. option:: VERILATOR_HGP_MAP
+
+   For internal use only. If set, assign mtasks to the threads in this map
+   file. See :ref:`HGP Thread Mapping`.
+
 .. option:: VERILATOR_NUMA_STRATEGY
 
    If set, controls NUMA assignment strategy for Verilator's thread pool

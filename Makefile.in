@@ -531,6 +531,7 @@ PY_PROGRAMS = \
   nodist/dot_importer \
   nodist/fuzzer/actual_fail \
   nodist/fuzzer/generate_dictionary \
+  nodist/hgp_frontier_map \
   nodist/install_test \
   nodist/lint_py_test_filter \
   nodist/log_changes \
