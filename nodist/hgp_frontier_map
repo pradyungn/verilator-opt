@@ -306,13 +306,18 @@ def stitch(graph, labels, band, parts, nets, weights, cap):
         trial = labels | {v: permutation[parts[v]] for v in band}
         if any(task.fixed >= 0 and trial[v] != task.fixed for v, task in graph.tasks.items()):
             return False
-        work = [sum(max(1, task.cost) for v, task in graph.tasks.items() if trial[v] == t)
-                for t in range(graph.threads)]
+        work = [
+            sum(max(1, task.cost) for v, task in graph.tasks.items() if trial[v] == t)
+            for t in range(graph.threads)
+        ]
         if max(work) > cap:
             return False
         cut = score(nets, weights, trial)
         estimate = pack(graph, trial)['packed_makespan']
-        candidates[permutation] = dict(permutation=permutation, packed=estimate, km1=cut, work=work)
+        candidates[permutation] = dict(permutation=permutation,
+                                       packed=estimate,
+                                       km1=cut,
+                                       work=work)
         # Preserve strong sharing, not merely as a tie-break after an unconstrained time choice.
         if cut <= before_cut and (estimate, cut) < best_key:
             best_key, best = (estimate, cut), trial
@@ -334,9 +339,13 @@ def stitch(graph, labels, band, parts, nets, weights, cap):
         if step is None:
             break
         current = step
-    return best, dict(before_packed=before_time, after_packed=best_key[0], before_km1=before_cut,
-                      after_km1=best_key[1], changed=sum(best[v] != labels[v] for v in band),
+    return best, dict(before_packed=before_time,
+                      after_packed=best_key[0],
+                      before_km1=before_cut,
+                      after_km1=best_key[1],
+                      changed=sum(best[v] != labels[v] for v in band),
                       matchings=[c for c in candidates.values() if c])
+
 
 def read_data(text, graph):
     """Parse a VERILATOR_HGP_DATA 3 sidecar into reader/writer records."""
@@ -415,15 +424,21 @@ def self_check():
     global EXHAUSTIVE_ORDERS  # pylint: disable=global-statement
     for EXHAUSTIVE_ORDERS in (24, 1):  # Every order, then swap search only
         labels = {0: 0, 1: 0, 2: 1}
-        after, report = stitch(graph, labels, [1, 2], {1: 0, 2: 1}, [[0, 1], [0, 2]], [100, 1], 200)
+        after, report = stitch(graph, labels, [1, 2], {
+            1: 0,
+            2: 1
+        }, [[0, 1], [0, 2]], [100, 1], 200)
         assert score([[0, 1], [0, 2]], [100, 1], after) <= 1
         assert report['after_packed'] <= report['before_packed']
         expensive_cut = parse_graph(graph.prefix.replace('v 1 10 ', 'v 1 50 '))
         original = {0: 0, 1: 1, 2: 0}
         faster = {0: 0, 1: 0, 2: 1}
-        assert pack(expensive_cut, faster)['packed_makespan'] < pack(expensive_cut, original)['packed_makespan']
-        retained, _ = stitch(expensive_cut, original, [1, 2], {1: 0, 2: 1},
-                             [[0, 2], [0, 1]], [100, 1], 200)
+        assert pack(expensive_cut, faster)['packed_makespan'] < pack(expensive_cut,
+                                                                     original)['packed_makespan']
+        retained, _ = stitch(expensive_cut, original, [1, 2], {
+            1: 0,
+            2: 1
+        }, [[0, 2], [0, 1]], [100, 1], 200)
         assert retained == original, 'Faster stitching discarded strong boundary connectivity'
         retained, _ = stitch(fixed, labels, [0, 1, 2], labels, [[0, 1]], [1], 200)
         assert retained[0] == 0
