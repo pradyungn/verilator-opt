@@ -160,14 +160,6 @@ static std::unique_ptr<OrderMTaskGraph> partition(OrderMoveGraph& moveGraph) {
     // Check for data hazards the partitioning left unordered
     checkDataHazards(*mTaskGraphp);
 
-    // Set OrderMoveVertex::userp to indicate the mtask it is part of.
-    moveGraph.userClearVertices();
-    for (V3GraphVertex* const vtxp : mTaskGraphp->vertices().unlinkable()) {
-        LogicMTask* const mtaskp = vtxp->as<LogicMTask>();
-        OrderMoveVertex::List& vertexList = mtaskp->vertexList();
-        while (OrderMoveVertex* const mVtxp = vertexList.unlinkFront()) mVtxp->userp(mtaskp);
-    }
-
     // Return the resulting MTask graph
     return mTaskGraphp;
 }
@@ -202,20 +194,16 @@ public:
 };
 
 //######################################################################
-// Entry point
+// Entry points
 
-AstNodeStmt* V3Order::createParallel(OrderMoveGraph& moveGraph, const std::string& tag,
-                                     bool slow) {
-    UINFO(2, "  Constructing parallel code for '" + tag + "'");
-
-    // For nondeterminism debugging
-    moveGraph.hashGraphDebug("V3Order::createParallel input OrderMoveGraph");
-    moveGraph.orderGraph().hashGraphDebug("V3Order::createParallel input OrderGraph");
-
-    // Partition moveGraph into LogicMTask's. The partitioner will set userp() on each logic
-    // vertex in the moveGraph to the MTask it belongs to.
-    const std::unique_ptr<OrderMTaskGraph> mTaskGraphp = partition(moveGraph);
-    if (dumpGraphLevel() >= 9) moveGraph.dumpDotFilePrefixed(tag + "_ordermv_mtasks");
+void V3Order::linkMoveVertices(OrderMoveGraph& moveGraph, OrderMTaskGraph& mTaskGraph) {
+    // Set OrderMoveVertex::userp to indicate the mtask it is part of.
+    moveGraph.userClearVertices();
+    for (V3GraphVertex& vtx : mTaskGraph.vertices()) {
+        LogicMTask* const mtaskp = vtx.as<LogicMTask>();
+        OrderMoveVertex::List& vertexList = mtaskp->vertexList();
+        while (OrderMoveVertex* const mVtxp = vertexList.unlinkFront()) mVtxp->userp(mtaskp);
+    }
 
     // Some variable OrderMoveVertices are not assigned to an MTask. Reroute and delete these.
     for (V3GraphVertex* const vtxp : moveGraph.vertices().unlinkable()) {
@@ -239,6 +227,19 @@ AstNodeStmt* V3Order::createParallel(OrderMoveGraph& moveGraph, const std::strin
             if (mtaskp != toMVtxp->userp()) VL_DO_DANGLING(edgep->unlinkDelete(), edgep);
         }
     }
+}
+
+AstNodeStmt* V3Order::createParallel(OrderMoveGraph& moveGraph, const std::string& tag,
+                                     bool slow) {
+    UINFO(2, "  Constructing parallel code for '" + tag + "'");
+
+    // For nondeterminism debugging
+    moveGraph.hashGraphDebug("V3Order::createParallel input OrderMoveGraph");
+    moveGraph.orderGraph().hashGraphDebug("V3Order::createParallel input OrderGraph");
+
+    // Partition moveGraph into LogicMTask's
+    const std::unique_ptr<OrderMTaskGraph> mTaskGraphp = partition(moveGraph);
+    linkMoveVertices(moveGraph, *mTaskGraphp);
     if (dumpGraphLevel() >= 9) moveGraph.dumpDotFilePrefixed(tag + "_ordermv_pruned");
 
     // Create the AstExecGraph node which represents the execution of the MTask graph.

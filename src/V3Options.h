@@ -484,7 +484,6 @@ private:
     bool m_fMergeCond;   // main switch: -fno-merge-cond: merge conditionals
     bool m_fMergeCondMotion = true; // main switch: -fno-merge-cond-motion: perform code motion
     bool m_fPheasant = false;  // main switch: -fpheasant: activity gating of 'nba' logic
-    bool m_fPheasantGraphStream = false;  // main switch: -fpheasant-graphstream
     bool m_fReloop;      // main switch: -fno-reloop: reform loops
     bool m_fReorder;     // main switch: -fno-reorder: reorder assignments in blocks
     bool m_fSlice = true;  // main switch: -fno-slice: array assignment slicing
@@ -846,7 +845,6 @@ public:
     bool fMergeCond() const { return m_fMergeCond; }
     bool fMergeCondMotion() const { return m_fMergeCondMotion; }
     bool fPheasant() const { return m_fPheasant; }
-    bool fPheasantGraphStream() const { return m_fPheasantGraphStream; }
     bool fReloop() const { return m_fReloop; }
     bool fReorder() const { return m_fReorder; }
     bool fSlice() const { return m_fSlice; }

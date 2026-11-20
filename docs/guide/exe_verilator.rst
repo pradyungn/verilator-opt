@@ -1130,12 +1130,6 @@ Summary:
    models; ignored with :vlopt:`--threads` above 1. A variable written both by
    such logic and by other logic is not supported.
 
-.. option:: -fpheasant-graphstream
-
-   Experimental. With :vlopt:`-fpheasant`, emit the groups of logic in
-   creation order as dependencies allow, instead of grouped by sensitivity
-   and in the order used to form them. For comparing the two orders.
-
 .. option:: --fourstate
 
    Enables four-state logic support. Experimental, for developer use only.

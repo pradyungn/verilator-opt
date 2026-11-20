@@ -1576,7 +1576,6 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
         fl->v3warn(DEPRECATED, "Option '-fno-merge-const-pool' is deprecated and has no effect");
     });
     DECL_OPTION("-fpheasant", FOnOff, &m_fPheasant);
-    DECL_OPTION("-fpheasant-graphstream", FOnOff, &m_fPheasantGraphStream);
     DECL_OPTION("-freloop", FOnOff, &m_fReloop);
     DECL_OPTION("-freorder", FOnOff, &m_fReorder);
     DECL_OPTION("-fslice", FOnOff, &m_fSlice);

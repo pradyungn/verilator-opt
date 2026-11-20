@@ -28,6 +28,7 @@
 #include <vector>
 
 class AstVarScope;
+class OrderMTaskGraph;
 
 namespace V3Sched {
 class ProcessList;
@@ -52,6 +53,10 @@ void processDomains(OrderGraph& graph,  //
 AstNodeStmt* createSerial(OrderMoveGraph& moveGraph, const std::string& tag, bool slow);
 
 AstNodeStmt* createParallel(OrderMoveGraph& moveGraph, const std::string& tag, bool slow);
+
+// Move the vertices of 'moveGraph' into the lists of the MTasks holding them, keeping only the
+// edges within an MTask
+void linkMoveVertices(OrderMoveGraph& moveGraph, OrderMTaskGraph& mTaskGraph);
 
 AstNodeStmt* createSerialPheasant(OrderMoveGraph& moveGraph, const std::string& tag, bool slow,
                                   const PheasantCtx& pheasantCtx);
