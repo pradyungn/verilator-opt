@@ -1,0 +1,3 @@
+[submodule "rtlmeter"]
+	path = rtlmeter
+	url = https://github.com/verilator/rtlmeter.git
