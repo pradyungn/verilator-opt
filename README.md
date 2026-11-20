@@ -4,7 +4,7 @@ This is a fork of Verilator with the optimizations from our report. It builds li
 normal Verilator, and pulls in [RTLMeter](https://github.com/verilator/rtlmeter) as a
 submodule for benchmarking:
 
-``` bash
+```bash
 git submodule update --init
 autoconf && ./configure && make -j8
 ```
@@ -14,7 +14,7 @@ with this Verilator. Any extra flags are passed straight to Verilator, so you ca
 turn on our features with the flags below. Every run rebuilds from scratch into
 `work/`, and prints the simulation speed when it finishes.
 
-``` bash
+```bash
 #USAGE:
 ./bench.sh <Design:config:test> [--hgp] [verilator flags...]
 
@@ -42,7 +42,7 @@ threshold.
 **HGP thread mapping:** `--hgp --threads 4`. This needs Mt-KaHyPar, which you can build
 once with:
 
-``` bash
+```bash
 git clone --recursive -b esa2026 https://github.com/kahypar/mt-kahypar.git
 cd mt-kahypar && cmake --preset default -B build -DKAHYPAR_DOWNLOAD_TBB=ON -DKAHYPAR_DISABLE_HWLOC=ON
 cmake --build build --target MtKaHyPar -j8
