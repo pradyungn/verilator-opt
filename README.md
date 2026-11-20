@@ -16,7 +16,7 @@ turn on our features with the flags below. Every run rebuilds from scratch into
 
 ```bash
 #USAGE:
-./bench.sh <Design:config:test> [--hgp] [verilator flags...]
+./bench.sh <Design:config:test | corundum> [--hgp] [verilator flags...]
 
 # Example:
 ./bench.sh XiangShan:mini-chisel6:dhry
@@ -24,6 +24,16 @@ turn on our features with the flags below. Every run rebuilds from scratch into
 
 # Compare two runs (from inside rtlmeter/):
 cd rtlmeter && ./rtlmeter compare ../work/XiangShan_mini-chisel6_dhry ../work/XiangShan_mini-chisel6_dhry_-fpheasant
+```
+
+The same script also runs the [Corundum](https://github.com/corundum/corundum) 100G NIC
+(`mqnic_core_pcie_us`, included in `corundum/`), which is driven by a cocotb (Python)
+testbench. The first run creates a Python environment in `corundum/venv` with cocotb.
+It prints the simulation's wall time, which includes the Python testbench:
+
+```bash
+./bench.sh corundum
+./bench.sh corundum -finst-share -fpheasant
 ```
 
 We recommend `XiangShan:mini-chisel6:dhry` as the benchmark, as it is the design where
