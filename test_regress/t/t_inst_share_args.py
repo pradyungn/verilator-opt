@@ -16,7 +16,8 @@ test.scenarios('simulator')
 test.sim_time = 11000
 
 # V3Combine already merges whole identical per-instance functions, so disable it to share runs
-test.compile(verilator_flags2=["-finst-share", "--inst-share-min-size", "0", "-fno-combine", "--stats"])
+test.compile(
+    verilator_flags2=["-finst-share", "--inst-share-min-size", "0", "-fno-combine", "--stats"])
 
 if test.vlt_all:
     # Sharing must happen, with at most MAX_ARGS (8) reference arguments per function

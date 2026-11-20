@@ -100,7 +100,8 @@ class StmtMatcher final {
                    && bit->second == ap;
         }
         if (!ap->dtypep()->similarDType(bp->dtypep())) return false;
-        if (ap->lifetime().isStatic() || bp->lifetime().isStatic() || ap->valuep() || bp->valuep()) {
+        if (ap->lifetime().isStatic() || bp->lifetime().isStatic() || ap->valuep()
+            || bp->valuep()) {
             return false;
         }
         m_fwd.emplace(ap, bp);
@@ -169,16 +170,18 @@ bool shareable(AstNode* stmtp) {
     bool ok = true;
     stmtp->foreach([&](const AstNode* np) {
         if (!ok) return;
-        if (VN_IS(np, CReturn) || VN_IS(np, JumpGo) || VN_IS(np, JumpBlock)
-            || VN_IS(np, CAwait) || VN_IS(np, Delay) || VN_IS(np, Fork)
+        if (VN_IS(np, CReturn) || VN_IS(np, JumpGo) || VN_IS(np, JumpBlock) || VN_IS(np, CAwait)
+            || VN_IS(np, Delay) || VN_IS(np, Fork)
             || VN_IS(np, Var)
             // Point to other nodes, but sameNode does not compare them
             || VN_IS(np, Disable) || VN_IS(np, ConstraintRef) || VN_IS(np, RSProdItem)
             || VN_IS(np, RandSequence) || VN_IS(np, NodeFTaskRef)) {
             ok = false;
         } else if (const AstNodeVarRef* const refp = VN_CAST(np, NodeVarRef)) {
-            if (!refp->varp() || refp->varScopep()) ok = false;
-            else if (isLocal(refp->varp()) && refp->varp()->lifetime().isStatic()) ok = false;
+            if (!refp->varp() || refp->varScopep())
+                ok = false;
+            else if (isLocal(refp->varp()) && refp->varp()->lifetime().isStatic())
+                ok = false;
         } else if (const AstText* const textp = VN_CAST(np, Text)) {
             // Raw C++ might use a local by name, return or suspend
             const string& text = textp->text();
@@ -279,8 +282,8 @@ class InstShareVisitor final {
     // 'localMapsr'. Returns the locals (of the first copy) that are referenced outside the
     // run in any copy: these become reference arguments.
     static std::set<const AstVar*> collectArgLocals(const std::vector<Seq>& seqs, const Run& run,
-                                             std::vector<AstVar*>& localsr,
-                                             std::vector<LocalMap>& localMapsr) {
+                                                    std::vector<AstVar*>& localsr,
+                                                    std::vector<LocalMap>& localMapsr) {
         const Seq& first = seqs[run.m_occs[0].m_seq];
         const size_t firstStart = run.m_occs[0].m_start;
         std::set<const AstVar*> escaping;
@@ -291,8 +294,9 @@ class InstShareVisitor final {
             const Seq& seq = seqs[o.m_seq];
             StmtMatcher matcher;
             for (size_t k = 0; k < run.m_len; ++k) {
-                UASSERT_OBJ(matcher.same(first.m_stmts[firstStart + k], seq.m_stmts[o.m_start + k]),
-                            seq.m_stmts[o.m_start + k], "Checked when choosing the run");
+                UASSERT_OBJ(
+                    matcher.same(first.m_stmts[firstStart + k], seq.m_stmts[o.m_start + k]),
+                    seq.m_stmts[o.m_start + k], "Checked when choosing the run");
             }
             std::vector<AstVar*> occLocals;
             std::set<const AstVar*> occEscaping;
@@ -364,7 +368,8 @@ class InstShareVisitor final {
                     const Seq& other = seqs[occ.m_seq];
                     StmtMatcher matcher;
                     size_t len = 0;
-                    while (i + len < seq.m_stmts.size() && occ.m_start + len < other.m_stmts.size()) {
+                    while (i + len < seq.m_stmts.size()
+                           && occ.m_start + len < other.m_stmts.size()) {
                         const size_t a = i + len;
                         const size_t b = occ.m_start + len;
                         // Ranges in the same function must not overlap
@@ -377,13 +382,15 @@ class InstShareVisitor final {
                     }
                     if (len) cands.push_back({occ, len});
                 }
-                UINFO(9, "  stmt " << s << ":" << i << " nodes=" << seq.m_nodes[i] << " cands="
-                                   << cands.size() << " maxlen="
-                                   << (cands.empty() ? 0
-                                                     : std::max_element(cands.begin(), cands.end(),
-                                                                        [](const Cand& x, const Cand& y) {
-                                                                            return x.m_len < y.m_len;
-                                                                        })->m_len)
+                UINFO(9, "  stmt " << s << ":" << i << " nodes=" << seq.m_nodes[i]
+                                   << " cands=" << cands.size() << " maxlen="
+                                   << (cands.empty()
+                                           ? 0
+                                           : std::max_element(cands.begin(), cands.end(),
+                                                              [](const Cand& x, const Cand& y) {
+                                                                  return x.m_len < y.m_len;
+                                                              })
+                                                 ->m_len)
                                    << " " << seq.m_stmts[i]);
                 if (cands.empty()) continue;
                 // Run lengths by estimated saving. The estimate counts as arguments the locals
@@ -407,9 +414,11 @@ class InstShareVisitor final {
                     if (saved > 0) choices.emplace_back(saved, len);
                 }
                 // Most saving first; equal savings stay shortest first
-                std::stable_sort(choices.begin(), choices.end(),
-                                 [](const std::pair<long, size_t>& a,
-                                    const std::pair<long, size_t>& b) { return a.first > b.first; });
+                std::stable_sort(
+                    choices.begin(), choices.end(),
+                    [](const std::pair<long, size_t>& a, const std::pair<long, size_t>& b) {
+                        return a.first > b.first;
+                    });
                 for (const std::pair<long, size_t>& choice : choices) {
                     const size_t len = choice.second;
                     Run run = makeRun(seqs, s, i, cands, len);
@@ -418,14 +427,15 @@ class InstShareVisitor final {
                     std::vector<LocalMap> localMaps;
                     const size_t args = collectArgLocals(seqs, run, locals, localMaps).size();
                     const Occ& first = run.m_occs[0];
-                    const long saved = savings(static_cast<long>(run.m_occs.size()),
-                                               countNodes(seqs[first.m_seq], first.m_start, len),
-                                               args);
+                    const long saved
+                        = savings(static_cast<long>(run.m_occs.size()),
+                                  countNodes(seqs[first.m_seq], first.m_start, len), args);
                     UINFO(9, "    len=" << len << " copies=" << run.m_occs.size()
                                         << " args=" << args << " saved=" << saved);
                     if (args > MAX_ARGS || saved <= 0) continue;
                     for (const Occ& o : run.m_occs) {
-                        for (size_t k = 0; k < len; ++k) seqs[o.m_seq].m_taken[o.m_start + k] = true;
+                        for (size_t k = 0; k < len; ++k)
+                            seqs[o.m_seq].m_taken[o.m_start + k] = true;
                     }
                     runs.push_back(std::move(run));
                     break;
@@ -441,8 +451,7 @@ class InstShareVisitor final {
         FileLine* const flp = first.m_stmts[firstStart]->fileline();
         std::vector<AstVar*> locals;
         std::vector<LocalMap> localMaps;
-        const std::set<const AstVar*> argLocals
-            = collectArgLocals(seqs, run, locals, localMaps);
+        const std::set<const AstVar*> argLocals = collectArgLocals(seqs, run, locals, localMaps);
 
         bool slow = true;
         for (const Occ& o : run.m_occs) slow &= seqs[o.m_seq].m_funcp->slow();
@@ -534,7 +543,8 @@ class InstShareVisitor final {
         std::map<const AstCFunc*, LocalRefs> localRefs;
         // Level 0: function bodies
         std::vector<Seq> seqs;
-        for (AstCFunc* const funcp : funcps) addSeq(seqs, funcp, &localRefs[funcp], funcp->stmtsp());
+        for (AstCFunc* const funcp : funcps)
+            addSeq(seqs, funcp, &localRefs[funcp], funcp->stmtsp());
         int number = 0;
         for (int depth = 0; depth <= MAX_DEPTH && !seqs.empty(); ++depth) {
             // References to locals as they are now (earlier levels moved some statements)
@@ -546,9 +556,8 @@ class InstShareVisitor final {
                 });
             }
             const std::vector<Run> runs = findRuns(seqs);
-            UINFO(4, "Module " << modp->prettyNameQ() << " depth " << depth << ": "
-                               << seqs.size() << " statement lists, " << runs.size()
-                               << " shared runs");
+            UINFO(4, "Module " << modp->prettyNameQ() << " depth " << depth << ": " << seqs.size()
+                               << " statement lists, " << runs.size() << " shared runs");
             for (const Run& run : runs) share(modp, seqs, run, number++);
             // Next level: branches of the 'if' statements not shared
             std::vector<Seq> inner;
