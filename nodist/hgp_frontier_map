@@ -15,7 +15,8 @@ import argparse
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
-from itertools import permutations
+from itertools import combinations, permutations
+from math import factorial
 import json
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ import subprocess
 
 Task = namedtuple("Task", "cost fixed workers hash")
 INT_MAX = 2**31 - 1
+EXHAUSTIVE_ORDERS = 24  # Up to 4 threads, try every block-to-thread order
 
 
 @dataclass
@@ -194,7 +196,8 @@ def pack(graph, labels):
         threads=[dict(thread=t, tasks=stream, finish=busy[t]) for t, stream in enumerate(streams)])
 
 
-def frontiers(graph, reference, target=8):
+def frontiers(graph, reference):
+    target = 2 * graph.threads  # Minimum tasks per frontier, so each thread has a choice
     pred = {v: [] for v in graph.tasks}
     for a, b in graph.edges:
         pred[b].append(a)
@@ -287,34 +290,53 @@ def partition_frontier(graph, band, labels, nets, weights, tool, work):
 
 
 def stitch(graph, labels, band, parts, nets, weights, cap):
+    """Map partition blocks to threads: every order for few threads, otherwise pairwise swaps
+    from block t on thread t (the order the anchored partition optimized), steepest ascent."""
     before_time = pack(graph, labels)['packed_makespan']
     before_cut = score(nets, weights, labels)
     best_key = (before_time, before_cut)
     best = labels
-    candidates = []
-    for permutation in permutations(range(graph.threads)):
+    candidates = {}
+
+    def evaluate(permutation):
+        nonlocal best_key, best
+        if permutation in candidates:
+            return False
+        candidates[permutation] = None
         trial = labels | {v: permutation[parts[v]] for v in band}
         if any(task.fixed >= 0 and trial[v] != task.fixed for v, task in graph.tasks.items()):
-            continue
-        work = [
-            sum(max(1, task.cost) for v, task in graph.tasks.items() if trial[v] == t)
-            for t in range(graph.threads)
-        ]
+            return False
+        work = [sum(max(1, task.cost) for v, task in graph.tasks.items() if trial[v] == t)
+                for t in range(graph.threads)]
         if max(work) > cap:
-            continue
+            return False
         cut = score(nets, weights, trial)
         estimate = pack(graph, trial)['packed_makespan']
-        candidates.append(dict(permutation=permutation, packed=estimate, km1=cut, work=work))
+        candidates[permutation] = dict(permutation=permutation, packed=estimate, km1=cut, work=work)
         # Preserve strong sharing, not merely as a tie-break after an unconstrained time choice.
         if cut <= before_cut and (estimate, cut) < best_key:
             best_key, best = (estimate, cut), trial
-    return best, dict(before_packed=before_time,
-                      after_packed=best_key[0],
-                      before_km1=before_cut,
-                      after_km1=best_key[1],
-                      changed=sum(best[v] != labels[v] for v in band),
-                      matchings=candidates)
+            return True
+        return False
 
+    current = tuple(range(graph.threads))
+    evaluate(current)
+    if factorial(graph.threads) <= EXHAUSTIVE_ORDERS:
+        for permutation in permutations(current):
+            evaluate(permutation)
+    while True:
+        step = None
+        for a, b in combinations(range(graph.threads), 2):
+            swapped = list(current)
+            swapped[a], swapped[b] = swapped[b], swapped[a]
+            if evaluate(tuple(swapped)):
+                step = tuple(swapped)
+        if step is None:
+            break
+        current = step
+    return best, dict(before_packed=before_time, after_packed=best_key[0], before_km1=before_cut,
+                      after_km1=best_key[1], changed=sum(best[v] != labels[v] for v in band),
+                      matchings=[c for c in candidates.values() if c])
 
 def read_data(text, graph):
     """Parse a VERILATOR_HGP_DATA 3 sidecar into reader/writer records."""
@@ -390,22 +412,22 @@ def self_check():
         pass
     else:
         raise AssertionError('Original pin ignored')
-    labels = {0: 0, 1: 0, 2: 1}
-    after, report = stitch(graph, labels, [1, 2], {1: 0, 2: 1}, [[0, 1], [0, 2]], [100, 1], 200)
-    assert score([[0, 1], [0, 2]], [100, 1], after) <= 1
-    assert report['after_packed'] <= report['before_packed']
-    expensive_cut = parse_graph(graph.prefix.replace('v 1 10 ', 'v 1 50 '))
-    original = {0: 0, 1: 1, 2: 0}
-    faster = {0: 0, 1: 0, 2: 1}
-    assert pack(expensive_cut, faster)['packed_makespan'] < pack(expensive_cut,
-                                                                 original)['packed_makespan']
-    retained, _ = stitch(expensive_cut, original, [1, 2], {
-        1: 0,
-        2: 1
-    }, [[0, 2], [0, 1]], [100, 1], 200)
-    assert retained == original, 'Faster stitching discarded strong boundary connectivity'
-    retained, _ = stitch(fixed, labels, [0, 1, 2], labels, [[0, 1]], [1], 200)
-    assert retained[0] == 0
+    global EXHAUSTIVE_ORDERS  # pylint: disable=global-statement
+    for EXHAUSTIVE_ORDERS in (24, 1):  # Every order, then swap search only
+        labels = {0: 0, 1: 0, 2: 1}
+        after, report = stitch(graph, labels, [1, 2], {1: 0, 2: 1}, [[0, 1], [0, 2]], [100, 1], 200)
+        assert score([[0, 1], [0, 2]], [100, 1], after) <= 1
+        assert report['after_packed'] <= report['before_packed']
+        expensive_cut = parse_graph(graph.prefix.replace('v 1 10 ', 'v 1 50 '))
+        original = {0: 0, 1: 1, 2: 0}
+        faster = {0: 0, 1: 0, 2: 1}
+        assert pack(expensive_cut, faster)['packed_makespan'] < pack(expensive_cut, original)['packed_makespan']
+        retained, _ = stitch(expensive_cut, original, [1, 2], {1: 0, 2: 1},
+                             [[0, 2], [0, 1]], [100, 1], 200)
+        assert retained == original, 'Faster stitching discarded strong boundary connectivity'
+        retained, _ = stitch(fixed, labels, [0, 1, 2], labels, [[0, 1]], [1], 200)
+        assert retained[0] == 0
+    EXHAUSTIVE_ORDERS = 24
     print('Self-check passed')
 
 
