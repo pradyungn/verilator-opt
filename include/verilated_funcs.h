@@ -1746,6 +1746,55 @@ inline QData VL_STREAML_FAST_QQI(int lbits, QData ld, IData rd_log2) VL_PURE {
     return ret >> (VL_QUADSIZE - lbits);
 }
 
+// Reverse the order of the (1 << rd_log2)-bit slices within one EData
+inline EData VL_STREAML_FAST_E(EData ld, IData rd_log2) VL_PURE {
+    static_assert(VL_EDATASIZE == 32, "masks below assume 32-bit EData");
+    EData ret = ld;
+    switch (rd_log2) {
+    case 0: ret = ((ret >> 1) & VL_UL(0x55555555)) | ((ret & VL_UL(0x55555555)) << 1);  // FALLTHRU
+    case 1: ret = ((ret >> 2) & VL_UL(0x33333333)) | ((ret & VL_UL(0x33333333)) << 2);  // FALLTHRU
+    case 2: ret = ((ret >> 4) & VL_UL(0x0f0f0f0f)) | ((ret & VL_UL(0x0f0f0f0f)) << 4);  // FALLTHRU
+    case 3: ret = ((ret >> 8) & VL_UL(0x00ff00ff)) | ((ret & VL_UL(0x00ff00ff)) << 8);  // FALLTHRU
+    case 4: ret = ((ret >> 16) | (ret << 16));  // FALLTHRU
+    default:;
+    }
+    return ret;
+}
+
+// Wide version for slice sizes that are a power of 2 up to VL_EDATASIZE, so no
+// slice straddles two words: reverse the slices within each word, reverse the
+// word order, then shift right by the padding above lbits. The most-significant
+// slice is pre-shifted as in VL_STREAML_FAST_III. owp must not alias lwp.
+inline WDataOutP VL_STREAML_FAST_WWI(int lbits, WDataOutP owp, WDataInP const lwp,
+                                     IData rd_log2) VL_MT_SAFE {
+    const int words = VL_WORDS_I(lbits);
+    const int pad = words * VL_EDATASIZE - lbits;
+    // Most-significant word, with bits above lbits cleared
+    EData msw = lwp[words - 1] & VL_MASK_E(lbits);
+    if (rd_log2) {
+        const int lbitsFloor = lbits & ~VL_MASK_I(rd_log2);  // max multiple of rd <= lbits
+        const int lbitsRem = lbits - lbitsFloor;  // number of bits in most-sig slice (MSS)
+        if (lbitsRem) {  // The MSS is in msw
+            const EData msbMask = VL_MASK_E(lbitsRem) << VL_BITBIT_E(lbitsFloor);
+            msw = (msw & ~msbMask) | ((msw & msbMask) << ((1 << rd_log2) - lbitsRem));
+        }
+    }
+    // Word i of the reversal before the shift is input word (words - 1 - i) reversed
+    EData lo = VL_STREAML_FAST_E(msw, rd_log2);
+    if (pad == 0) {
+        owp[0] = lo;
+        for (int i = 1; i < words; ++i) owp[i] = VL_STREAML_FAST_E(lwp[words - 1 - i], rd_log2);
+        return owp;
+    }
+    for (int i = 0; i < words - 1; ++i) {
+        const EData hi = VL_STREAML_FAST_E(lwp[words - 2 - i], rd_log2);
+        owp[i] = (lo >> pad) | (hi << (VL_EDATASIZE - pad));
+        lo = hi;
+    }
+    owp[words - 1] = lo >> pad;
+    return owp;
+}
+
 template <typename T>
 inline void VL_STREAML_FAST_RQI(int lbits, VlQueue<T>& q, QData ld, IData rd_log2) VL_PURE {
     const QData ret = VL_STREAML_FAST_QQI(lbits, ld, rd_log2);

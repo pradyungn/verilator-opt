@@ -1511,6 +1511,7 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     DECL_OPTION("-fcase-tree", FOnOff, &m_fCaseTree);
     DECL_OPTION("-fcoalesce", FOnOff, &m_fCoalesce);
     DECL_OPTION("-fcombine", FOnOff, &m_fCombine);
+    DECL_OPTION("-finst-share", FOnOff, &m_fInstShare);
     DECL_OPTION("-fconst", FOnOff, &m_fConst);
     DECL_OPTION("-fconst-before-dfg", FOnOff, &m_fConstBeforeDfg);
     DECL_OPTION("-fconst-bit-op-tree", FOnOff, &m_fConstBitOpTree);
@@ -1625,6 +1626,10 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     DECL_OPTION("-inline-cfuncs", Set, &m_inlineCFuncs);
     DECL_OPTION("-inline-cfuncs-product", Set, &m_inlineCFuncsProduct);
     DECL_OPTION("-inline-mult", Set, &m_inlineMult);
+    DECL_OPTION("-inst-share-min-size", CbVal, [this, fl](int val) {
+        m_instShareMinSize = val;
+        if (val < 0) fl->v3fatal("--inst-share-min-size must be non-negative: " << val);
+    });
     DECL_OPTION("-instr-count-dpi", CbVal, [this, fl](int val) {
         m_instrCountDpi = val;
         if (m_instrCountDpi < 0) fl->v3fatal("--instr-count-dpi must be non-negative: " << val);

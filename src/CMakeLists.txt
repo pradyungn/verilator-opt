@@ -122,6 +122,7 @@ set(HEADERS
     V3Hasher.h
     V3HierBlock.h
     V3Inline.h
+    V3InstShare.h
     V3InlineCFuncs.h
     V3Inst.h
     V3InstrCount.h
@@ -311,6 +312,7 @@ set(COMMON_SOURCES
     V3Hasher.cpp
     V3HierBlock.cpp
     V3Inline.cpp
+    V3InstShare.cpp
     V3InlineCFuncs.cpp
     V3Inst.cpp
     V3InstrCount.cpp

@@ -1867,6 +1867,17 @@ public:
                 puts(cvtToStr(rd_log2) + ")");
                 return;
             }
+        } else if (nodep->lhsp()->isWide()
+                   && !(VN_IS(nodep->backp(), Assign)
+                        && VN_IS(nodep->backp()->op2p()->dtypep()->skipRefp(), QueueDType))) {
+            // Wide: power of 2 slice sizes up to a word never straddle words
+            const AstConst* const constp = VN_CAST(nodep->rhsp(), Const);
+            if (constp && constp->num().countOnes() == 1 && constp->toUInt() <= VL_EDATASIZE) {
+                const uint32_t rd_log2 = V3Number::log2b(constp->toUInt());
+                emitOpName(nodep, "VL_STREAML_FAST_WWI(%lw, %P, %li, " + cvtToStr(rd_log2) + ")",
+                           nodep->lhsp(), nullptr, nullptr);
+                return;
+            }
         }
         if (VN_IS(nodep->backp(), Assign)
             && VN_IS(nodep->backp()->op2p()->dtypep()->skipRefp(), QueueDType)) {

@@ -376,6 +376,7 @@ private:
     int         m_inlineCFuncs = 20;   // main switch: --inline-cfuncs
     int         m_inlineCFuncsProduct = 200;   // main switch: --inline-cfuncs-product
     int         m_inlineMult = 2000;   // main switch: --inline-mult
+    int         m_instShareMinSize = 300000;   // main switch: --inst-share-min-size
     int         m_instrCountDpi = 200;   // main switch: --instr-count-dpi
     bool        m_jsonEditNums = true; // main switch: --no-json-edit-nums
     bool        m_jsonIds = true; // main switch: --no-json-ids
@@ -453,6 +454,7 @@ private:
     bool m_fCaseTree;    // main switch: -fno-case-tree: case tree conversion
     bool m_fCoalesce;    // main switch: -fno-coalesce: coalesce copied variables
     bool m_fCombine;     // main switch: -fno-combine: common icode packing
+    bool m_fInstShare = false;  // main switch: -finst-share: share code across instances
     bool m_fConst;       // main switch: -fno-const: constant folding
     bool m_fConstBeforeDfg = true;  // main switch: -fno-const-before-dfg for testing only!
     bool m_fConstBitOpTree;  // main switch: -fno-const-bit-op-tree constant bit op tree
@@ -696,6 +698,7 @@ public:
     int inlineCFuncs() const { return m_inlineCFuncs; }
     int inlineCFuncsProduct() const { return m_inlineCFuncsProduct; }
     int inlineMult() const { return m_inlineMult; }
+    int instShareMinSize() const { return m_instShareMinSize; }
     int instrCountDpi() const { return m_instrCountDpi; }
     int localizeMaxSize() const { return m_localizeMaxSize; }
     bool jsonEditNums() const { return m_jsonEditNums; }
@@ -810,6 +813,7 @@ public:
     bool fCaseTree() const { return m_fCaseTree; }
     bool fCoalesce() const { return m_fCoalesce; }
     bool fCombine() const { return m_fCombine; }
+    bool fInstShare() const { return m_fInstShare; }
     bool fConst() const { return m_fConst; }
     bool fConstBeforeDfg() const { return m_fConstBeforeDfg; }
     bool fConstBitOpTree() const { return m_fConstBitOpTree; }

@@ -69,6 +69,7 @@
 #include "V3HashTable.h"
 #include "V3HierBlock.h"
 #include "V3Inline.h"
+#include "V3InstShare.h"
 #include "V3InlineCFuncs.h"
 #include "V3Inst.h"
 #include "V3Interface.h"
@@ -538,6 +539,9 @@ static void process() {
 
             // Icache packing; combine common code in each module's functions into subroutines
             if (v3Global.opt.fCombine()) V3Combine::combineAll(v3Global.rootp());
+
+            // Share statements common to the instances of a module
+            if (v3Global.opt.fInstShare()) V3InstShare::instShareAll(v3Global.rootp());
         }
 
         V3Error::abortIfErrors();
