@@ -13,7 +13,9 @@ test.top_filename = "t/t_pheasant_gate.v"
 
 test.scenarios('vlt')
 
-test.compile(verilator_flags2=['-fpheasant', '--stats', '--pheasant-min-gate-cost', '20', '--pheasant-partition-size', '1'])
+test.compile(verilator_flags2=[
+    '-fpheasant', '--stats', '--pheasant-min-gate-cost', '20', '--pheasant-partition-size', '1'
+])
 
 # Clean flags must start dirty whatever the reset values
 test.execute(all_run_flags=['+verilator+rand+reset+2'])

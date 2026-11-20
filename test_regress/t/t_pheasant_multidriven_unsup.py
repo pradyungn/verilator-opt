@@ -11,9 +11,6 @@ import vltest_bootstrap
 
 test.scenarios('linter')
 
-
-test.lint(fails=True,
-          verilator_flags2=['-fpheasant'],
-          expect_filename=test.golden_filename)
+test.lint(fails=True, verilator_flags2=['-fpheasant'], expect_filename=test.golden_filename)
 
 test.passes()
