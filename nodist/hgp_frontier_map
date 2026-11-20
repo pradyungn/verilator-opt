@@ -47,7 +47,7 @@ def parse_graph(text):
     if len(lines) <= end or lines[end] != "END_GRAPH\n":
         raise ValueError("Missing END_GRAPH newline or incorrect graph dimensions")
     tasks = {}
-    for line in lines[1 : 1 + count]:
+    for line in lines[1:1 + count]:
         fields = line.split()
         if len(fields) != 6 or fields[0] != "v":
             raise ValueError("Invalid vertex row")
@@ -61,7 +61,7 @@ def parse_graph(text):
         raise ValueError("Vertices must be sorted by ID")
     edges = []
     predecessors = {task_id: [] for task_id in tasks}
-    for line in lines[1 + count : end]:
+    for line in lines[1 + count:end]:
         fields = line.split()
         if len(fields) != 3 or fields[0] != "e":
             raise ValueError("Invalid edge row")
@@ -73,7 +73,7 @@ def parse_graph(text):
     if edges != sorted(set(edges)):
         raise ValueError("Edges must be sorted and unique")
     TopologicalSorter(predecessors).prepare()
-    return Graph("".join(lines[: end + 1]), threads, tasks, edges, "".join(lines[end + 1 :]))
+    return Graph("".join(lines[:end + 1]), threads, tasks, edges, "".join(lines[end + 1:]))
 
 
 def validate_labels(graph, labels):
@@ -106,7 +106,8 @@ def parse_labels(graph):
 
 def map_text(graph, labels):
     validate_labels(graph, labels)
-    return graph.prefix + "".join(f"m {task_id} {labels[task_id]}\n" for task_id in graph.tasks) + "END_MAP\n"
+    return graph.prefix + "".join(f"m {task_id} {labels[task_id]}\n"
+                                  for task_id in graph.tasks) + "END_MAP\n"
 
 
 def data_nets(records):
@@ -123,23 +124,26 @@ def data_nets(records):
                     or sum(w * len(net) for net, w in zip(nets, weights)) > INT_MAX):
         raise ValueError('Shared-variable connectivity objective exceeds native int32 limits')
     # Each shared variable counts once; byte traffic and heap aliasing are not modeled.
-    metadata = dict(shared_fields=len(shared), aggregated_nets=len(nets),
-                    read_only_shared_fields=sum(not record['writers'] for record in shared),
-                    footprint_scope='observed AST-visible model members; approximate locality proxy',
-                    weight_unit='one per shared logical variable; identical pin sets add their units')
+    metadata = dict(
+        shared_fields=len(shared),
+        aggregated_nets=len(nets),
+        read_only_shared_fields=sum(not record['writers'] for record in shared),
+        footprint_scope='observed AST-visible model members; approximate locality proxy',
+        weight_unit='one per shared logical variable; identical pin sets add their units')
     return nets, weights, metadata
 
 
 def score(nets, weights, labels):
-    return sum(weight * (len({labels[node] for node in net}) - 1)
-               for net, weight in zip(nets, weights))
+    return sum(weight * (len({labels[node]
+                              for node in net}) - 1) for net, weight in zip(nets, weights))
 
 
 def pack(graph, labels):
     """Single-worker-task port of V3ExecGraph::PackThreads; checked against C++ DOTs."""
     validate_labels(graph, labels)
-    if sum(task.cost for task in graph.tasks.values()) > INT_MAX or any(
-            30 * task.cost > 2**32 - 1 for task in graph.tasks.values()):
+    if sum(task.cost
+           for task in graph.tasks.values()) > INT_MAX or any(30 * task.cost > 2**32 - 1
+                                                              for task in graph.tasks.values()):
         raise ValueError('Costs exceed the checked packer arithmetic range')
     pred = {v: [] for v in graph.tasks}
     succ = {v: [] for v in graph.tasks}
@@ -183,10 +187,11 @@ def pack(graph, labels):
         ready.remove(v)
         ready.update(w for w in succ[v] if all(p in times for p in pred[w]))
     assert len(times) == len(graph.tasks)
-    return dict(packed_makespan=max(busy),
-                task_times={str(v): times[v] for v in sorted(times)},
-                threads=[dict(thread=t, tasks=stream, finish=busy[t])
-                         for t, stream in enumerate(streams)])
+    return dict(
+        packed_makespan=max(busy),
+        task_times={str(v): times[v]
+                    for v in sorted(times)},
+        threads=[dict(thread=t, tasks=stream, finish=busy[t]) for t, stream in enumerate(streams)])
 
 
 def frontiers(graph, reference, target=8):
@@ -231,23 +236,29 @@ def partition_frontier(graph, band, labels, nets, weights, tool, work):
     real_costs = [max(1, graph.tasks[v].cost) for v in ids]
     costs = real_costs + [1] * graph.threads
     nominal = 110 * ((sum(real_costs) + graph.threads - 1) // graph.threads) // 100
-    pinned_loads = [sum(max(1, graph.tasks[v].cost) for v in ids if graph.tasks[v].fixed == t)
-                    for t in range(graph.threads)]
+    pinned_loads = [
+        sum(max(1, graph.tasks[v].cost) for v in ids if graph.tasks[v].fixed == t)
+        for t in range(graph.threads)
+    ]
     cap = max(nominal, max(costs), max(pinned_loads)) + 1
-    path = work/'data.hgr'
-    path.write_text(f'{len(local_nets)} {len(costs)} 11 1\n' + ''.join(
-        f'{weight} ' + ' '.join(map(str, net)) + '\n'
-        for net, weight in zip(local_nets, local_weights)) + ''.join(f'{w}\n' for w in costs))
-    fixed = work/'fixed.txt'
-    fixed.write_text(''.join(f'{graph.tasks[v].fixed}\n' for v in ids)
-                     + ''.join(f'{t}\n' for t in range(graph.threads)))
-    command = [str(tool.resolve()), '--hypergraph', str(path.resolve()), '--fixed', str(fixed.resolve()),
-               '--blocks', str(graph.threads), '--epsilon', '0.10', '--objective', 'km1',
-               '--preset-type', 'deterministic', '--s-num-threads', '1', '--seed', '1',
-               '--input-file-format', 'hmetis', '--write-partition-file', 'true',
-               '--partition-output-folder', str(work.resolve()), '--part-weights',
-               *map(str, [cap] * graph.threads)]
-    with (work/'partition.log').open('w') as log:
+    path = work / 'data.hgr'
+    path.write_text(f'{len(local_nets)} {len(costs)} 11 1\n' +
+                    ''.join(f'{weight} ' + ' '.join(map(str, net)) + '\n'
+                            for net, weight in zip(local_nets, local_weights)) +
+                    ''.join(f'{w}\n' for w in costs))
+    fixed = work / 'fixed.txt'
+    fixed.write_text(''.join(f'{graph.tasks[v].fixed}\n'
+                             for v in ids) + ''.join(f'{t}\n' for t in range(graph.threads)))
+    command = [
+        str(tool.resolve()), '--hypergraph',
+        str(path.resolve()), '--fixed',
+        str(fixed.resolve()), '--blocks',
+        str(graph.threads), '--epsilon', '0.10', '--objective', 'km1', '--preset-type',
+        'deterministic', '--s-num-threads', '1', '--seed', '1', '--input-file-format', 'hmetis',
+        '--write-partition-file', 'true', '--partition-output-folder',
+        str(work.resolve()), '--part-weights', *map(str, [cap] * graph.threads)
+    ]
+    with (work / 'partition.log').open('w') as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
     files = list(work.glob(f'data.hgr.part{graph.threads}.*.KaHyPar'))
     if len(files) != 1:
@@ -256,17 +267,23 @@ def partition_frontier(graph, band, labels, nets, weights, tool, work):
     if len(rows) != len(costs) or any(not 0 <= t < graph.threads for t in rows):
         raise ValueError('Invalid frontier partition dimensions/labels')
     assert rows[len(ids):] == list(range(graph.threads)), 'Boundary anchor moved'
-    assert all(graph.tasks[v].fixed < 0 or rows[i] == graph.tasks[v].fixed for i, v in enumerate(ids))
-    block_loads = [sum(w for w, label in zip(costs, rows) if label == t) for t in range(graph.threads)]
+    assert all(graph.tasks[v].fixed < 0 or rows[i] == graph.tasks[v].fixed
+               for i, v in enumerate(ids))
+    block_loads = [
+        sum(w for w, label in zip(costs, rows) if label == t) for t in range(graph.threads)
+    ]
     feasible = max(block_loads) <= cap
-    log = re.sub(r'\x1b\[[0-9;]*m', '', (work/'partition.log').read_text())
+    log = re.sub(r'\x1b\[[0-9;]*m', '', (work / 'partition.log').read_text())
     objectives = re.findall(r'^\s*km1\s*=\s*(\d+)', log, re.MULTILINE)
     independent = score(local_nets, local_weights, dict(enumerate(rows, 1)))
     assert objectives and int(objectives[-1]) == independent, 'Native frontier KM1 differs'
-    return dict(zip(ids, rows)), dict(cap=cap - 1, nominal_cap=nominal,
-        block_loads=[w - 1 for w in block_loads],
-        feasible=feasible, anchored_nets=len(local_nets), native_km1=independent,
-        intrinsic_or_pinned_cap_relaxation=cap - 1 > nominal)
+    return dict(zip(ids, rows)), dict(cap=cap - 1,
+                                      nominal_cap=nominal,
+                                      block_loads=[w - 1 for w in block_loads],
+                                      feasible=feasible,
+                                      anchored_nets=len(local_nets),
+                                      native_km1=independent,
+                                      intrinsic_or_pinned_cap_relaxation=cap - 1 > nominal)
 
 
 def stitch(graph, labels, band, parts, nets, weights, cap):
@@ -279,8 +296,10 @@ def stitch(graph, labels, band, parts, nets, weights, cap):
         trial = labels | {v: permutation[parts[v]] for v in band}
         if any(task.fixed >= 0 and trial[v] != task.fixed for v, task in graph.tasks.items()):
             continue
-        work = [sum(max(1, task.cost) for v, task in graph.tasks.items() if trial[v] == t)
-                for t in range(graph.threads)]
+        work = [
+            sum(max(1, task.cost) for v, task in graph.tasks.items() if trial[v] == t)
+            for t in range(graph.threads)
+        ]
         if max(work) > cap:
             continue
         cut = score(nets, weights, trial)
@@ -289,10 +308,12 @@ def stitch(graph, labels, band, parts, nets, weights, cap):
         # Preserve strong sharing, not merely as a tie-break after an unconstrained time choice.
         if cut <= before_cut and (estimate, cut) < best_key:
             best_key, best = (estimate, cut), trial
-    return best, dict(before_packed=before_time, after_packed=best_key[0], before_km1=before_cut,
-                      after_km1=best_key[1], changed=sum(best[v] != labels[v] for v in band),
+    return best, dict(before_packed=before_time,
+                      after_packed=best_key[0],
+                      before_km1=before_cut,
+                      after_km1=best_key[1],
+                      changed=sum(best[v] != labels[v] for v in band),
                       matchings=candidates)
-
 
 
 def read_data(text, graph):
@@ -327,23 +348,29 @@ def check_dot(graph, labels, schedule, text):
     pattern = (r'^  mt(\d+) \[label="mt\1 \((\d+):(\d+)\)\\ncost=\d+\\npriority=\d+" '
                r'.*pos="[^,"]+,(-?[\d.]+)!"')
     rows = re.findall(pattern, text, re.MULTILINE)
-    actual = {int(v): (int(start), int(finish), round(-float(y) / 1.5))
-              for v, start, finish, y in rows}
-    expected = {v: (times['start'], times['finish'], labels[v])
-                for v, times in ((int(k), t) for k, t in schedule['task_times'].items())}
+    actual = {
+        int(v): (int(start), int(finish), round(-float(y) / 1.5))
+        for v, start, finish, y in rows
+    }
+    expected = {
+        v: (times['start'], times['finish'], labels[v])
+        for v, times in ((int(k), t) for k, t in schedule['task_times'].items())
+    }
     if len(rows) != len(graph.tasks) or actual != expected:
         raise ValueError('Python packer disagrees with the C++ schedule DOT')
 
 
 def self_check():
     graph = parse_graph('VERILATOR_HGP_GRAPH 1 2 3 2\n'
-        'v 0 100 -1 1 a\nv 1 10 -1 1 b\nv 2 5 -1 1 c\ne 0 1\ne 0 2\nEND_GRAPH\n')
+                        'v 0 100 -1 1 a\nv 1 10 -1 1 b\nv 2 5 -1 1 c\ne 0 1\ne 0 2\nEND_GRAPH\n')
     result = pack(graph, {0: 0, 1: 0, 2: 1})
     assert result['task_times']['2']['start'] == 109  # Successor caps cross-thread padding.
     assert result['packed_makespan'] == 114
     dot = '\n'.join(f'  mt{v} [label="mt{v} ({t["start"]}:{t["finish"]})\\ncost=1\\npriority=1" '
-                    f'pos="1,{-1.5 * thread}!"]' for (v, t), thread in
-                    zip(((int(k), t) for k, t in result['task_times'].items()), (0, 0, 1)))
+                    f'pos="1,{-1.5 * thread}!"]'
+                    for (v,
+                         t), thread in zip(((int(k), t)
+                                            for k, t in result['task_times'].items()), (0, 0, 1)))
     check_dot(graph, {0: 0, 1: 0, 2: 1}, result, dot)
     try:
         check_dot(graph, {0: 0, 1: 0, 2: 1}, result, dot.replace('(109:114)', '(110:115)'))
@@ -351,8 +378,9 @@ def self_check():
         pass
     else:
         raise AssertionError('Mismatched C++ schedule accepted')
-    data = read_data(graph.prefix + 'VERILATOR_HGP_DATA 3 2\nv 1 0 "TOP.a" 0 1,2\n'
-                     'v 1 0 "TOP.b" - 0\nEND_DATA\n', graph)
+    data = read_data(
+        graph.prefix + 'VERILATOR_HGP_DATA 3 2\nv 1 0 "TOP.a" 0 1,2\n'
+        'v 1 0 "TOP.b" - 0\nEND_DATA\n', graph)
     assert data_nets(data)[:2] == ([(0, 1, 2)], [1])
     # A cut improvement may not erase a dependency or override a genuine pin.
     fixed = parse_graph(graph.prefix.replace('v 0 100 -1', 'v 0 100 0'))
@@ -369,9 +397,12 @@ def self_check():
     expensive_cut = parse_graph(graph.prefix.replace('v 1 10 ', 'v 1 50 '))
     original = {0: 0, 1: 1, 2: 0}
     faster = {0: 0, 1: 0, 2: 1}
-    assert pack(expensive_cut, faster)['packed_makespan'] < pack(expensive_cut, original)['packed_makespan']
-    retained, _ = stitch(expensive_cut, original, [1, 2], {1: 0, 2: 1},
-                         [[0, 2], [0, 1]], [100, 1], 200)
+    assert pack(expensive_cut, faster)['packed_makespan'] < pack(expensive_cut,
+                                                                 original)['packed_makespan']
+    retained, _ = stitch(expensive_cut, original, [1, 2], {
+        1: 0,
+        2: 1
+    }, [[0, 2], [0, 1]], [100, 1], 200)
     assert retained == original, 'Faster stitching discarded strong boundary connectivity'
     retained, _ = stitch(fixed, labels, [0, 1, 2], labels, [[0, 1]], [1], 200)
     assert retained[0] == 0
@@ -381,7 +412,9 @@ def self_check():
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('graph', nargs='?', type=Path,
+    parser.add_argument('graph',
+                        nargs='?',
+                        type=Path,
                         help='VERILATOR_HGP_DUMP path; reads its .map and .data sidecars')
     parser.add_argument('output', nargs='?', type=Path, help='new directory for hgp.map and logs')
     parser.add_argument('--tool', type=Path, help='MtKaHyPar executable')
@@ -402,29 +435,47 @@ def main():
         check_dot(graph, baseline, reference, args.check_dot.read_text())
     args.output.mkdir()
     bands = frontiers(graph, reference)
-    global_cap = max(110 * ((sum(max(1, t.cost) for t in graph.tasks.values())
-                             + graph.threads - 1)//graph.threads)//100,
-                     max(sum(max(1, t.cost) for v, t in graph.tasks.items() if baseline[v] == i)
-                         for i in range(graph.threads)))
+    global_cap = max(
+        110 * ((sum(max(1, t.cost)
+                    for t in graph.tasks.values()) + graph.threads - 1) // graph.threads) // 100,
+        max(
+            sum(max(1, t.cost) for v, t in graph.tasks.items() if baseline[v] == i)
+            for i in range(graph.threads)))
     history = []
     # One greedy forward pass; frontiers are never revisited after later frontiers change.
     for index, band in enumerate(bands):
         parts, metadata = partition_frontier(graph, band, labels, nets, weights, args.tool,
-                                             args.output/f'frontier-{index}')
+                                             args.output / f'frontier-{index}')
         if metadata['feasible']:
             labels, merge = stitch(graph, labels, band, parts, nets, weights, global_cap)
         else:
             merge = dict(changed=0, reason='Native frontier exceeds capacity; keep current labels')
         history.append(dict(tasks=band, partition=metadata, merge=merge))
-        print(index, 'tasks', len(band), 'merge', {k:v for k,v in merge.items() if k!='matchings'}, flush=True)
-    report = dict(data=data_info, frontiers=history, epsilon=.10, global_work_cap=global_cap,
-                  baseline_km1=score(nets, weights, baseline), candidate_km1=score(nets, weights, labels),
-                  baseline_packed=reference['packed_makespan'], candidate_schedule=pack(graph, labels),
+        print(index,
+              'tasks',
+              len(band),
+              'merge', {
+                  k: v
+                  for k, v in merge.items() if k != 'matchings'
+              },
+              flush=True)
+    report = dict(data=data_info,
+                  frontiers=history,
+                  epsilon=.10,
+                  global_work_cap=global_cap,
+                  baseline_km1=score(nets, weights, baseline),
+                  candidate_km1=score(nets, weights, labels),
+                  baseline_packed=reference['packed_makespan'],
+                  candidate_schedule=pack(graph, labels),
                   changed_labels=sum(labels[v] != baseline[v] for v in labels))
-    (args.output/'hgp.map').write_text(map_text(graph, labels), encoding='ascii')
-    (args.output/'mapping.json').write_text(json.dumps(report, indent=2)+'\n')
-    print('RESULT', report['changed_labels'], report['baseline_km1'], report['candidate_km1'],
-          report['candidate_schedule']['packed_makespan'], flush=True)
+    (args.output / 'hgp.map').write_text(map_text(graph, labels), encoding='ascii')
+    (args.output / 'mapping.json').write_text(json.dumps(report, indent=2) + '\n')
+    print('RESULT',
+          report['changed_labels'],
+          report['baseline_km1'],
+          report['candidate_km1'],
+          report['candidate_schedule']['packed_makespan'],
+          flush=True)
 
 
 if __name__ == '__main__':

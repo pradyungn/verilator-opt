@@ -330,8 +330,8 @@ HGP Thread Mapping
 
 For internal use only. An external tool may choose which thread runs each
 mtask. Verilate once with :vlopt:`VERILATOR_HGP_DUMP` and
-:vlopt:`VERILATOR_HGP_DATA`, compute a new map, then Verilate again with the
-same design and options and :vlopt:`VERILATOR_HGP_MAP`:
+:vlopt:`VERILATOR_HGP_DATA`, compute a new map, then Verilate again with
+the same design and options and :vlopt:`VERILATOR_HGP_MAP`:
 
 .. code-block:: bash
 
